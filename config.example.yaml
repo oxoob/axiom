@@ -6,6 +6,10 @@ server:
   port: 8904
 
 plotter:
+  # nextdraw = the real plotter; simulated = no hardware (env AXIOM_PLOTTER_BACKEND overrides)
+  backend: nextdraw
+  # simulated plots run this many times faster than the estimated real plot time
+  simulation_speed: 1.0
   # NextDraw API model: 8 = NextDraw 8511, 9 = NextDraw 1117, 10 = NextDraw 2234;
   # 1-7 = AxiDraw models (1 = V2/V3/SE A4, 2 = V3/A3 or SE/A3, 3 = V3 XLX, 4 = MiniKit,
   # 5 = SE/A1, 6 = SE/A2, 7 = V3/B6)

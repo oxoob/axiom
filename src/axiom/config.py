@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,6 +30,10 @@ class ServerSettings(_Section):
 
 
 class PlotterSettings(_Section):
+    # "nextdraw" drives the real plotter; "simulated" needs no hardware (development, demos).
+    backend: Literal["nextdraw", "simulated"] = "nextdraw"
+    # Simulated plots run this many times faster than the estimated real plot time.
+    simulation_speed: float = Field(default=1.0, gt=0)
     # NextDraw API `model` option (nextdraw-api 1.7.5), determines travel limits:
     # 1 = AxiDraw V2/V3/SE A4, 2 = AxiDraw V3/A3 or SE/A3, 3 = AxiDraw V3 XLX,
     # 4 = AxiDraw MiniKit, 5 = AxiDraw SE/A1, 6 = AxiDraw SE/A2, 7 = AxiDraw V3/B6,
@@ -71,6 +75,13 @@ def load_settings(home: Path | None = None) -> Settings:
             raise ValueError(f"{config_file}: expected a mapping at the top level")
         data = loaded
     data.pop("home", None)  # the home directory is never read from the file itself
+    # AXIOM_PLOTTER_BACKEND overrides the file, e.g. `simulated` for local development.
+    backend = os.environ.get("AXIOM_PLOTTER_BACKEND")
+    if backend:
+        plotter = data.get("plotter") or {}
+        if not isinstance(plotter, dict):
+            raise ValueError(f"{config_file}: 'plotter' must be a mapping")
+        data["plotter"] = {**plotter, "backend": backend}
     return Settings(home=home, **data)
 
 

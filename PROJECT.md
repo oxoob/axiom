@@ -125,6 +125,14 @@ Findings so far, from offline plot preview with nextdraw-api 1.7.5 (hardware run
 - During a resume the progress counter starts at 0 and jumps to the pause point once the already-plotted part is skipped; the dashboard shows progress as the maximum of the counter and the resume position.
 - Hardware questions for the Mini: real stop latency after a pause request, behaviour of the physical pause button (code 102), and homing before a resume.
 
+# Plotter abstraction (`src/axiom/plotter/`)
+- `base.py` – the `PlotterBackend` interface and shared types (`PlotOptions`, `Estimate`, `PlotResult`, `PlotCode`, `ManualCommand`). Backends are synchronous and run one plot at a time: `plot()` blocks; `request_pause()` and `travel_mm()` may be called from other threads during a plot. Units are mm and seconds.
+- `nextdraw_backend.py` – the real plotter via the `nextdraw` library. Library-internal progress access is confined to one function.
+- `simulated.py` – no hardware: estimates come from the NextDraw plot preview (so simulated plots take as long as real ones, divided by `simulation_speed`), plots advance over time, can be paused and resumed (resume data stored on the SVG root), mimic the library's progress jump on resume, and manual commands update a simple machine state.
+- `manager.py` – `PlotManager`: one job at a time in a worker thread, with states idle → plotting → pausing → paused → plotting / idle, plus error. Progress is the maximum travel seen for the job, so it never goes backwards across a resume. A pause requested before the backend starts plotting is repeated until it lands. Manual commands are refused while plotting.
+- configuration: `plotter.backend` is `nextdraw` (default) or `simulated`; the environment variable `AXIOM_PLOTTER_BACKEND` overrides it. `make dev-api` uses the simulated plotter by default.
+- API so far: `GET /api/plotter` (manager snapshot); `GET /api/status` reports `plotting` from the manager. Endpoints to start, pause, resume and cancel plots and for manual controls come next, with the Plot Dashboard.
+
 # Paint reloading (phase 4)
 The NextDraw software has no native paint-dipping support, so this project implements it:
 - each special area has a position (taught via jogging), a type (paint/water/rag/...) and an optional pen-down depth for dipping.

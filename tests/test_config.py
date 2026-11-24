@@ -44,3 +44,15 @@ def test_example_config_is_valid(tmp_path: Path) -> None:
     example = Path(__file__).resolve().parents[1] / "config.example.yaml"
     (tmp_path / "config.yaml").write_text(example.read_text())
     load_settings(tmp_path)
+
+
+def test_plotter_backend_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert load_settings(tmp_path).plotter.backend == "nextdraw"
+    (tmp_path / "config.yaml").write_text("plotter:\n  model: 10\n")
+    monkeypatch.setenv("AXIOM_PLOTTER_BACKEND", "simulated")
+    settings = load_settings(tmp_path)
+    assert settings.plotter.backend == "simulated"
+    assert settings.plotter.model == 10  # other plotter settings from the file are kept
+    monkeypatch.setenv("AXIOM_PLOTTER_BACKEND", "bogus")
+    with pytest.raises(ValidationError):
+        load_settings(tmp_path)

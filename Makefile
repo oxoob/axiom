@@ -18,8 +18,9 @@ install:
 	uv sync
 	cd frontend && npm ci
 
+# The dev API server uses the simulated plotter unless AXIOM_PLOTTER_BACKEND says otherwise.
 dev-api:
-	uv run axiom serve --reload
+	AXIOM_PLOTTER_BACKEND="$${AXIOM_PLOTTER_BACKEND:-simulated}" uv run axiom serve --reload
 
 dev-web:
 	cd frontend && npm run dev

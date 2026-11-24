@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from axiom import __version__
 from axiom.config import Settings, ensure_dirs, load_settings
+from axiom.plotter import PlotManager, PlotOptions, PlotterBackend, create_backend
 
 # src/axiom/app.py -> repository root -> frontend/dist
 DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -36,13 +37,16 @@ def plotter_library_version() -> str | None:
         return None
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, backend: PlotterBackend | None = None) -> FastAPI:
     settings = settings or load_settings()
     ensure_dirs(settings)
 
     app = FastAPI(title="axiom", version=__version__)
     app.state.settings = settings
-    app.state.plotting = False  # set by the plot worker once it exists
+    plotter = PlotManager(
+        backend or create_backend(settings.plotter), PlotOptions.from_settings(settings.plotter)
+    )
+    app.state.plotter = plotter
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -50,12 +54,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/status")
     def status() -> dict[str, object]:
+        # `"plotting":true` is what the deploy/restart scripts check before stopping the server.
         return {
             "version": __version__,
-            "plotting": app.state.plotting,
+            "plotting": plotter.is_plotting,
+            "plotter_backend": plotter.backend.name,
             "plotter_library": plotter_library_version(),
             "plotter_model": settings.plotter.model,
         }
+
+    @app.get("/api/plotter")
+    def plotter_state() -> dict[str, object]:
+        return plotter.snapshot()
 
     dist = frontend_dist()
     if (dist / "index.html").exists():

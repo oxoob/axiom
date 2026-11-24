@@ -26,6 +26,7 @@ def test_status(client: TestClient) -> None:
     assert body["plotting"] is False
     assert body["plotter_library"] == "1.7.5"
     assert body["plotter_model"] == 9
+    assert body["plotter_backend"] == "nextdraw"
 
 
 def test_creates_data_dirs(tmp_path: Path, client: TestClient) -> None:
@@ -46,3 +47,31 @@ def test_serves_built_frontend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     client = TestClient(create_app(load_settings(tmp_path / "home")))
     assert "axiom-frontend" in client.get("/").text
     assert client.get("/health").status_code == 200  # API routes still win over static files
+
+
+def test_plotter_snapshot_and_plotting_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from conftest import wait_for
+
+    from axiom.plotter import Estimate
+    from axiom.plotter.simulated import SimulatedBackend
+
+    monkeypatch.setenv("AXIOM_FRONTEND_DIST", str(tmp_path / "no-dist"))
+    backend = SimulatedBackend(
+        speed=10, estimator=lambda svg, opts: Estimate(1.0, 90.0, 100.0, 1), tick_s=0.005
+    )
+    app = create_app(load_settings(tmp_path / "home"), backend=backend)
+    client = TestClient(app)
+
+    snap = client.get("/api/plotter").json()
+    assert snap["backend"] == "simulated"
+    assert snap["state"] == "idle"
+    assert client.get("/api/status").json()["plotting"] is False
+
+    app.state.plotter.start("<svg/>", name="api-test")
+    status = client.get("/api/status")
+    assert status.json()["plotting"] is True
+    assert '"plotting":true' in status.text  # the exact text the deploy scripts look for
+    wait_for(lambda: client.get("/api/plotter").json()["state"] == "idle")
+    assert client.get("/api/plotter").json()["last_job"]["name"] == "api-test"
