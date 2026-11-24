@@ -172,6 +172,20 @@ def test_failed_iteration_keeps_the_generator(store: ProjectStore) -> None:
         store.add_iteration("rose-curves", generator="x", svg=None)
 
 
+def test_reasoning_is_stored_with_the_iteration(store: ProjectStore) -> None:
+    store.create(spec())
+    with_reasoning = store.add_iteration(
+        "rose-curves", generator="g", svg=None, error="e", reasoning="Read 'offset' as inset."
+    )
+    assert with_reasoning.has_reasoning
+    path = store.iteration_file("rose-curves", 1, "reasoning")
+    assert path.name == "reasoning.txt" and path.read_text() == "Read 'offset' as inset."
+    without = store.add_iteration("rose-curves", generator="g", svg=None, error="e")
+    assert not without.has_reasoning
+    with pytest.raises(IterationNotFound):
+        store.iteration_file("rose-curves", 2, "reasoning")
+
+
 def test_incomplete_iteration_folder_is_ignored(store: ProjectStore) -> None:
     store.create(spec())
     store.add_iteration("rose-curves", generator="g1", svg=SVG)

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { api, type ServerStatus } from './api'
+  import ConfigArea from './config/ConfigArea.svelte'
+  import DesignArea from './design/DesignArea.svelte'
   import PlotDashboard from './PlotDashboard.svelte'
   import ProjectsArea from './projects/ProjectsArea.svelte'
   import { route } from './router.svelte'
@@ -52,28 +54,19 @@
   </span>
 </header>
 
-<main>
+<main class:wide={area.id === 'design'}>
   {#if area.id === 'projects'}
     <h2>Projects</h2>
     <ProjectsArea />
+  {:else if area.id === 'design'}
+    <DesignArea />
   {:else}
     <h2>{area.label}</h2>
     <p class="muted">{area.note}</p>
     {#if area.id === 'plot'}
       <PlotDashboard />
     {:else}
-      <p class="muted">Placeholder — arrives in phase {area.phase}.</p>
+      <ConfigArea {status} />
     {/if}
-  {/if}
-
-  {#if area.id === 'config' && status}
-    <dl>
-      <dt>Plotter backend</dt>
-      <dd>{status.plotter_backend}</dd>
-      <dt>Plotter model</dt>
-      <dd>{status.plotter_model}</dd>
-      <dt>Plotter library (nextdraw-api)</dt>
-      <dd>{status.plotter_library ?? 'not installed'}</dd>
-    </dl>
   {/if}
 </main>

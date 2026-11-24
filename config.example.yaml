@@ -20,3 +20,37 @@ plotter:
   homing: true
   # USB serial port or machine nickname; null = use the first plotter found
   port: null
+
+llm:
+  # openai = any OpenAI-compatible server (oMLX, Ollama, LM Studio, llama.cpp, cloud APIs);
+  # fake = built-in canned answers for demos (env AXIOM_LLM_BACKEND overrides)
+  backend: openai
+  # oMLX serves on the port set in its settings (e.g. http://127.0.0.1:1905/v1)
+  base_url: http://127.0.0.1:1905/v1
+  # bearer token, if the server needs one; env AXIOM_LLM_API_KEY overrides
+  api_key: null
+  # default model; null = the first model the server lists. The Design Area can pick another.
+  model: null
+  temperature: null   # null = the server's default
+  max_tokens: 16000   # room for reasoning models
+  timeout_s: 600
+  # per-model overrides, e.g.:
+  # models:
+  #   Qwen3.8-27B-4bit:
+  #     temperature: 0.7
+  #     max_tokens: 30000
+  #     extra: {top_k: 20}   # extra request fields for this model
+  models: {}
+
+persona:
+  robot_name: The Robot
+  robot_pronouns: it/its
+  artist_name: The Artist
+  artist_pronouns: he/him
+
+design:
+  max_repairs: 2             # automatic retries after a failing generator, then ask
+  generator_timeout_s: 30
+  generator_memory_mb: 1024
+  os_sandbox: auto           # macOS sandbox-exec: auto, required or off
+  history_messages: 24       # conversation messages sent to the LLM

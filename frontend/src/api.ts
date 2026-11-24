@@ -197,6 +197,17 @@ export interface Iteration {
   estimate: Estimate | null
   has_svg: boolean
   has_preview: boolean
+  has_reasoning: boolean
+  model: string | null
+  stats: IterationStats | null
+}
+
+export interface IterationStats {
+  layers?: { layer: number; name: string; paths: number; length_mm: number }[]
+  paths?: number
+  points?: number
+  clipped?: number
+  log?: string
 }
 
 export interface PlotSettings {
@@ -227,6 +238,7 @@ export interface Message {
   role: 'artist' | 'robot' | 'system'
   text: string
   iteration: number | null
+  model: string | null
 }
 
 const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`
@@ -234,6 +246,7 @@ const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}
 export const projectUrls = {
   iterationSvg: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/out.svg`,
   iterationGenerator: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/generator.py`,
+  iterationReasoning: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/reasoning.txt`,
   iterationPreview: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/preview.png`,
   finalSvg: (slug: string) => `${projectPath(slug)}/final.svg`,
   thumbnail: (slug: string) => `${projectPath(slug)}/thumbnail.png`,
@@ -261,6 +274,123 @@ export const projects = {
     if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, null)
     return response.text()
   },
+}
+
+// --- Design ----------------------------------------------------------------------------
+
+export type DesignState = 'idle' | 'running' | 'done' | 'failed' | 'cancelled'
+export type DesignPhase = 'starting' | 'thinking' | 'writing' | 'running' | 'checking' | 'estimating' | 'done'
+/** 'latest' = the newest working iteration; null = a fresh start; or an iteration number. */
+export type Parent = number | 'latest' | null
+
+export interface DesignJob {
+  state: DesignState
+  id?: string
+  slug?: string
+  request?: string
+  model?: string | null
+  phase?: DesignPhase
+  attempt?: number
+  max_attempts?: number
+  elapsed_s?: number
+  reply?: string
+  reasoning?: string
+  iterations?: number[]
+  messages?: number[]
+  error?: string | null
+  version?: number
+}
+
+export interface ModelList {
+  backend: string
+  base_url: string
+  default: string | null
+  models: string[]
+  error: string | null
+}
+
+export const design = {
+  start: (slug: string, text: string, parent: Parent, model: string | null) =>
+    request<DesignJob>('POST', `${projectPath(slug)}/design`, { text, parent, model }),
+  state: (slug: string) => request<DesignJob>('GET', `${projectPath(slug)}/design`),
+  cancel: (slug: string) => request<DesignJob>('POST', `${projectPath(slug)}/design/cancel`),
+  models: () => request<ModelList>('GET', '/api/llm/models'),
+  testModels: (llm: LLMInput) => request<ModelList>('POST', '/api/llm/models', llm),
+}
+
+/** Live design-job snapshots via SSE, with polling while the stream is down. */
+export function subscribeDesign(slug: string, onSnapshot: (job: DesignJob) => void): () => void {
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+  const source = new EventSource(`${projectPath(slug)}/design/events`)
+  source.onopen = () => {
+    if (pollTimer) clearInterval(pollTimer)
+    pollTimer = null
+  }
+  source.onmessage = (event) => onSnapshot(JSON.parse(event.data) as DesignJob)
+  source.onerror = () => {
+    if (pollTimer) return
+    pollTimer = setInterval(() => {
+      design.state(slug).then(onSnapshot).catch(() => {})
+    }, 1000)
+  }
+  return () => {
+    source.close()
+    if (pollTimer) clearInterval(pollTimer)
+  }
+}
+
+// --- Configuration ---------------------------------------------------------------------
+
+export interface ModelSettings {
+  temperature: number | null
+  max_tokens: number | null
+  extra: Record<string, unknown>
+}
+
+export interface LLMSettings {
+  backend: 'openai' | 'fake'
+  base_url: string
+  model: string | null
+  temperature: number | null
+  max_tokens: number
+  timeout_s: number
+  models: Record<string, ModelSettings>
+}
+
+/** For saving: api_key null/undefined = keep the stored key, '' = remove it. */
+export interface LLMInput extends LLMSettings {
+  api_key?: string | null
+}
+
+export interface PersonaSettings {
+  robot_name: string
+  robot_pronouns: string
+  artist_name: string
+  artist_pronouns: string
+}
+
+export interface DesignSettings {
+  max_repairs: number
+  generator_timeout_s: number
+  generator_memory_mb: number
+  os_sandbox: 'auto' | 'required' | 'off'
+  history_messages: number
+}
+
+export interface AppConfig {
+  file: string
+  llm: LLMSettings & { api_key_set: boolean; api_key_from_env: boolean; backend_from_env: boolean }
+  persona: PersonaSettings
+  design: DesignSettings
+  server: { host: string; port: number }
+  plotter: Record<string, unknown>
+}
+
+export const config = {
+  get: () => request<AppConfig>('GET', '/api/config'),
+  saveLLM: (llm: LLMInput) => request<AppConfig>('PUT', '/api/config/llm', llm),
+  savePersona: (persona: PersonaSettings) => request<AppConfig>('PUT', '/api/config/persona', persona),
+  saveDesign: (settings: DesignSettings) => request<AppConfig>('PUT', '/api/config/design', settings),
 }
 
 export function formatDate(iso: string | null | undefined): string {

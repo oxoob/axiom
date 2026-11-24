@@ -17,6 +17,10 @@ make check       # ruff, ty (non-blocking), svelte-check, pytest
 make build-web   # build the frontend into frontend/dist (served by the API server)
 ```
 
+The dev API server uses the simulated plotter. For the Design Area, set the LLM in the
+Configuration area (oMLX: server URL `http://127.0.0.1:<port>/v1`, its API key, a default model),
+or try it without a model: `AXIOM_LLM_BACKEND=fake make dev-api`.
+
 ## Plotter Host
 
 One-time: copy `deploy.env.example` to `deploy.env` and fill in the Plotter Host's address.

@@ -84,6 +84,14 @@ These apply to every generated design and must be part of the LLM system prompt.
 - The script is stored with each iteration; it *is* the formula/generative description, satisfying the "formulas in metadata" requirement, and can be re-run, compared and modified.
 - Generated SVG is validated against the plotter constraints before it is shown or plotted.
 
+Implementation (phase 2):
+- **Drawing library** `axiom.draw` (`src/axiom/draw.py`, standard library only): `generate(d)` receives a `Drawing` for the project page. Millimetres, origin top-left, y down, angles counter-clockwise. Layers numbered from 1 take their colour and width from the project's tools. Shapes: polyline, polygon, line, rect, circle, ellipse, arc, parametric curve, cubic Bézier, hatch (even-odd, holes, cross-hatching), plus helpers (polar, regular_polygon, star, rotate, translate, scale, clip_polyline, ...). Curves are flattened to 0.4 mm segments; lines are clipped at the page edge (counted and reported); at most 2 million points. The SVG gets `width`/`height` in mm, a matching viewBox, and NextDraw layer names (`1 name`, `!2 name`: a pause before each later layer for the tool change).
+- **Sandbox** (`src/axiom/sandbox/`), four layers: (1) a separate `python -I -S -B` process without environment, in its own process group, with a wall-clock timeout; (2) on macOS, `sandbox-exec` with a profile that denies network, file writes, fork/exec and reading the home folder, `/tmp`, `/Volumes` (except the Python install and the drawing library); (3) resource limits (CPU time, no file writes, no child processes) plus a memory watchdog in the server (libproc), since macOS does not enforce `RLIMIT_AS`; (4) inside the child, an audit hook that refuses every event outside a short allowlist (no `open`, sockets, `os.system`, new imports, ...), and restricted builtins whose import only allows `axiom.draw` and pure modules (math, random, itertools, functools, collections, ...). `random` is seeded (904), so a script always gives the same drawing. Tested escapes: importing os, reaching os through `random._os`, `object.__subclasses__()` tricks, reading `~` (blocked by the OS layer alone), endless loops, an 80 GB allocation.
+- **Design loop** (`src/axiom/design/`): one turn per request, as a background job (one per project). The Artist's message is stored; the LLM gets the system prompt (persona, geometry expertise, plotter constraints, script contract, the drawing library reference, the project's page and tools), the recent conversation (`design.history_messages`), the working iteration's script, and the scripts of iterations the request mentions as `#n`. The reply is streamed (reasoning output kept apart, also `<think>` tags) and parsed: text, `Summary:` line, one complete ```python script. No script = a question or answer, no iteration. A script is run, checked and estimated and stored as an iteration (with model and drawing statistics). If it fails or its SVG fails the check, the error goes back to the LLM for up to `design.max_repairs` (default 2) more attempts, each kept as an iteration based on the failed one; then The Robot reports the error and asks The Artist how to continue. A turn can be stopped; LLM errors become a system message.
+- **LLM client** (`src/axiom/llm.py`): OpenAI-compatible streaming chat over httpx (`/models`, `/chat/completions`), per-model settings (temperature, max tokens, extra request fields), and a **fake** backend with canned answers for tests and demos (`llm.backend: fake` or `AXIOM_LLM_BACKEND=fake`; "break" or "fail" in a request shows the repair path).
+- **API**: `POST /api/projects/{slug}/design` (text, parent `latest`/null/n, model) starts a turn (409 while one runs); `GET …/design` the job snapshot, `GET …/design/events` live snapshots (SSE), `POST …/design/cancel`; `GET /api/llm/models`, `POST /api/llm/models` (test unsaved settings); `GET /api/config`, `PUT /api/config/llm|persona|design`.
+- **Design Area UI** (`frontend/src/design/`, `#/design`, `#/design/<slug>`): project picker; conversation with live streaming, phase and repair attempt, the reasoning folded away, Stop; message box with "Based on" (latest working iteration, fresh start, or any #n) and a model picker (remembered in the browser; falls back to the host's default when the host's server does not have it); the selected iteration in a pan/zoom viewer with the tools' colours and widths on a paper-coloured page and per-layer toggles (the SVG is shown only through `<img>`, never inserted into the page); summary, parent, error, estimate, layer statistics, warnings; Continue from #n, Plot, Make final, SVG, Generator (code), Reasoning (the model's thinking for that attempt); an iteration strip.
+
 # Platform details
 - it will run a local server, that serves four areas:
   * Projects Area
@@ -168,7 +176,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
   - pyaxidraw (AxiDraw API 3.9.6) was evaluated first but only supports AxiDraw models 1–6, so it was replaced
 - FastAPI + uvicorn for the server
 - httpx for LLM API calls
-- LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers Ollama, LM Studio, llama.cpp, vLLM and most cloud providers
+- LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers oMLX, Ollama, LM Studio, llama.cpp, vLLM and most cloud providers. Both machines run **oMLX** (local MLX models); each host has its own LLM settings in its own `config.yaml`, edited in the Configuration area (server URL, API key, default model, per-model settings), and the Design Area picks the model per turn.
 - frontend: **Svelte** (with Vite), built to static files that are served by FastAPI. TypeScript is kept on 6.x because svelte-check does not yet support TypeScript 7 on its own.
 - Node.js (LTS) on both machines: the dev machine for frontend development, the Plotter Host to build the frontend during deploy
 - uv installs and manages Python 3.12 itself on both machines
@@ -186,7 +194,8 @@ The NextDraw software has no native paint-dipping support, so this project imple
 # Configuration
 - is in yaml format
 - contains plotter settings exposed by the NextDraw API, including the **model** (default 9 = NextDraw 1117; determines travel limits), pen lift type and automatic homing
-- contains LLM settings (base URL, API key, model name)
+- contains LLM settings (backend, base URL, API key, default model, temperature, max tokens, timeout, per-model overrides), design-loop settings (automatic repairs, generator time and memory limits, macOS sandbox auto/required/off, history length)
+- the Configuration area edits and saves the LLM, persona and design sections (the file is rewritten without its comments, with mode 0600 since it may hold an API key; the key is never sent back to the browser); server and plotter settings are shown read-only (they need a restart). `AXIOM_LLM_BACKEND` and `AXIOM_LLM_API_KEY` override the file and are never written to it.
 - contains server settings (bind address, port)
 - lives on the Plotter Host, outside the code checkout; deployment settings for the scripts are separate (`deploy.env` on the dev machine, see Environments and deployment)
 - contains persona settings (see Internal LLM settings)
@@ -203,6 +212,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
     iterations/
       001/
         generator.py      # LLM-written generator script
+        reasoning.txt     # the LLM's reasoning ("thinking") for this attempt, if it sent any
         out.svg           # resulting plot SVG
         preview.png       # simulated render
       002/ ...
@@ -220,7 +230,7 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
 - the folder name (slug) comes from the title when the project is created and never changes; duplicates get `-2`, `-3`, ...
 - `config.yaml`: per-project plot settings (pen heights, speeds, path ordering); unset values use the machine defaults.
 - `conversation.jsonl`: one message per line: id, time, role (`artist`, `robot`, `system`), text, and the iteration it produced or refers to. A torn last line (crash mid-write) is skipped.
-- `iterations/NNN/iteration.yaml`: number, **parent** (the iteration it was based on; null for a fresh start, so the history can branch), summary, the conversation message that produced it, status (`ok`, or `error` with the error text when the generator failed; the generator is kept either way), and the SVG check and plot estimate at creation time.
+- `iterations/NNN/iteration.yaml`: number, **parent** (the iteration it was based on; null for a fresh start, so the history can branch), summary, the conversation message that produced it, status (`ok`, or `error` with the error text when the generator failed; the generator is kept either way), and the SVG check and plot estimate at creation time, the model, and drawing statistics. Each attempt's reasoning is kept next to it in `reasoning.txt`, so how the model read a request can be reviewed later; replies without a script (questions) keep no reasoning.
 - every write goes to a temporary file and is renamed into place; an iteration exists only once its `iteration.yaml` is written, so a crash never leaves a half iteration.
 - finalizing copies the iteration's `out.svg` to `final.svg` and its `preview.png` (if any) to `thumbnail.png`.
 - deleting moves the project to `projects/.trash/<slug>-<time>`; the app never removes it.
@@ -230,8 +240,8 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
 - Projects Area UI (`frontend/src/projects/`, hash routes `#/projects`, `#/projects/new`, `#/projects/<slug>`, `#/projects/<slug>/edit`):
   * list: cards with a cover (thumbnail, else final SVG, else the newest iteration's SVG), size, iteration count and final badge.
   * new / edit: title, page size presets (A5, A4, A3, Letter, squares, custom) with orientation and a live check against the plotter travel, surface, one tool per layer (kind, name, width, colour, mm per dip), special areas, notes.
-  * project page: iterations newest first with preview, "based on #n" links, status and error, estimate and check warnings; actions Plot (hands the SVG to the Plot Dashboard), Make final, SVG, Generator; final artwork; tools and special areas; the conversation with links to iterations; Edit and Delete (to trash, with confirmation). "Open in Design" is there but disabled until the Design Area exists.
-- not yet: the Design Area (creating iterations through the LLM), applying a project's plot settings when plotting, and backups of the projects folder.
+  * project page: iterations newest first with preview, "based on #n" links, status and error, estimate and check warnings; actions Plot (hands the SVG to the Plot Dashboard), Make final, SVG, Generator; final artwork; tools and special areas; the conversation with links to iterations; Edit and Delete (to trash, with confirmation). "Open in Design" opens the project in the Design Area.
+- not yet: applying a project's plot settings when plotting, editing a generator script by hand, the simulated render (phase 3), and backups of the projects folder.
 
 # Initialize a project
 - Set the size
@@ -246,4 +256,5 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
   * the LLM refers to itself as 'The Robot', pronouns 'it/its'.
   * the LLM refers to the user as 'The Artist', pronouns 'he/him'.
 - this LLM should avoid prose and use short, clear responses.
-- this LLM should ask for clarity if it is uncertain what The Artist means.
+- when a request is ambiguous or conflicting, the LLM chooses the most plausible reading quickly, without long deliberation, and states it in its reply (e.g. "Read 'offset' as an inset outline."). It does not stop to ask: The Artist corrects the phrasing in the next iteration if needed. (An intentionally ambiguous test request showed ~80% of 5 minutes of reasoning going in circles between "ask" and "choose" while the prompt still said "ask when unsure".)
+- building on an iteration keeps everything it draws intact (shapes, positions, sizes, layers); only what The Artist asks for is added or changed, and existing elements change only when the request says so. New random values come from a separate generator (`random.Random(n)`), so they do not shift the existing random sequence (a test showed an added random offset changing 24 of 25 existing squares).

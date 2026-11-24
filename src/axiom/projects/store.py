@@ -9,6 +9,7 @@ Layout (one folder per project under the projects directory):
       iterations/001/
         iteration.yaml        Iteration
         generator.py          generator script that produced the SVG
+        reasoning.txt         the LLM's reasoning ("thinking") for this attempt, if any
         out.svg               plot SVG (absent if the generator failed)
         preview.png           simulated render (phase 3)
       final.svg               copy of the finalized iteration's SVG
@@ -57,15 +58,17 @@ ITERATION_FILE = "iteration.yaml"
 GENERATOR_FILE = "generator.py"
 SVG_FILE = "out.svg"
 PREVIEW_FILE = "preview.png"
+REASONING_FILE = "reasoning.txt"
 FINAL_SVG = "final.svg"
 THUMBNAIL = "thumbnail.png"
 TRASH_DIR = ".trash"
 
-IterationFile = Literal["generator", "svg", "preview"]
+IterationFile = Literal["generator", "svg", "preview", "reasoning"]
 _ITERATION_FILES: dict[str, str] = {
     "generator": GENERATOR_FILE,
     "svg": SVG_FILE,
     "preview": PREVIEW_FILE,
+    "reasoning": REASONING_FILE,
 }
 
 
@@ -269,6 +272,7 @@ class ProjectStore:
         role: Literal["artist", "robot", "system"],
         text: str,
         iteration: int | None = None,
+        model: str | None = None,
     ) -> Message:
         with self._lock:
             path = self._dir(slug) / CONVERSATION_FILE
@@ -281,6 +285,7 @@ class ProjectStore:
                 role=role,
                 text=text,
                 iteration=iteration,
+                model=model,
             )
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(message.model_dump_json() + "\n")
@@ -329,8 +334,11 @@ class ProjectStore:
         check: dict[str, Any] | None = None,
         estimate: dict[str, Any] | None = None,
         preview_png: bytes | None = None,
+        reasoning: str | None = None,
+        model: str | None = None,
+        stats: dict[str, Any] | None = None,
     ) -> Iteration:
-        """Store a new iteration. Without an SVG (generator failed) pass the error."""
+        """Store a new iteration. Pass the error when it failed (with or without an SVG)."""
         if svg is None and error is None:
             raise InvalidOperation("an iteration needs an SVG or an error")
         with self._lock:
@@ -353,18 +361,23 @@ class ProjectStore:
                 _atomic_write(path / SVG_FILE, svg.encode())
             if preview_png is not None:
                 _atomic_write(path / PREVIEW_FILE, preview_png)
+            if reasoning:
+                _atomic_write(path / REASONING_FILE, reasoning.encode())
             iteration = Iteration(
                 number=number,
                 parent=parent,
                 created=now(),
                 summary=summary,
                 message=message,
-                status="ok" if svg is not None else "error",
+                status="error" if error is not None else "ok",
                 error=error,
                 check=check,
                 estimate=estimate,
                 has_svg=svg is not None,
                 has_preview=preview_png is not None,
+                has_reasoning=bool(reasoning),
+                model=model,
+                stats=stats,
             )
             # iteration.yaml last: an iteration exists only once it is complete.
             _write_yaml(path / ITERATION_FILE, iteration)

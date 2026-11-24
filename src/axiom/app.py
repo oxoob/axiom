@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -11,9 +12,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from axiom import __version__
+from axiom.api_design import router as design_router
 from axiom.api_plot import router as plot_router
 from axiom.api_projects import router as projects_router
 from axiom.config import Settings, ensure_dirs, load_settings
+from axiom.design import DesignBusy, DesignManager
+from axiom.llm import LLMClient
 from axiom.plotter import (
     InvalidState,
     PlotManager,
@@ -54,7 +58,11 @@ def plotter_library_version() -> str | None:
         return None
 
 
-def create_app(settings: Settings | None = None, backend: PlotterBackend | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    backend: PlotterBackend | None = None,
+    llm_client: Callable[[Settings], LLMClient] | None = None,
+) -> FastAPI:
     settings = settings or load_settings()
     ensure_dirs(settings)
 
@@ -65,6 +73,12 @@ def create_app(settings: Settings | None = None, backend: PlotterBackend | None 
     )
     app.state.plotter = plotter
     app.state.projects = ProjectStore(settings.projects_dir)
+    app.state.design = DesignManager(
+        app.state.projects,
+        lambda: app.state.settings,  # re-read: the configuration can change at runtime
+        estimate=plotter.estimate,
+        client_factory=llm_client,
+    )
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -97,8 +111,13 @@ def create_app(settings: Settings | None = None, backend: PlotterBackend | None 
             status_code, detail = 400, str(exc)
         return JSONResponse(status_code=status_code, content={"detail": detail})
 
+    @app.exception_handler(DesignBusy)
+    def design_busy(request: Request, exc: DesignBusy) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
     app.include_router(plot_router)
     app.include_router(projects_router)
+    app.include_router(design_router)
 
     dist = frontend_dist()
     if (dist / "index.html").exists():

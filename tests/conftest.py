@@ -9,6 +9,8 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # Keep the developer's environment (e.g. `make dev-api` settings) out of the tests.
     monkeypatch.delenv("AXIOM_PLOTTER_BACKEND", raising=False)
     monkeypatch.delenv("AXIOM_HOME", raising=False)
+    monkeypatch.delenv("AXIOM_LLM_BACKEND", raising=False)
+    monkeypatch.delenv("AXIOM_LLM_API_KEY", raising=False)
 
 
 def wait_for(predicate: Callable[[], bool], timeout: float = 5.0, interval: float = 0.005) -> None:

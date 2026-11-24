@@ -1,0 +1,437 @@
+"""The design loop: one turn of The Artist and The Robot, run as a background job.
+
+A turn: store The Artist's message, ask the LLM (streamed), and if the reply has a script,
+run it in the sandbox, check the SVG, estimate the plot and store it as a new iteration.
+When the script fails or its SVG fails the check, the error goes back to the LLM for up to
+``design.max_repairs`` more attempts; every attempt is kept as an iteration. After that,
+The Robot reports the problem and waits for The Artist.
+
+One job per project at a time. Jobs live in memory; everything worth keeping is in the
+project store, so a restart only loses a turn that was still running.
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from axiom.config import Settings
+from axiom.design import prompts
+from axiom.design.reply import Reply, parse_reply
+from axiom.llm import ChatMessage, LLMCancelled, LLMClient, LLMError, create_client, resolve_model
+from axiom.plotter.base import Estimate
+from axiom.plotter.models import ModelInfo, model_info
+from axiom.projects import Iteration, Message, Project, ProjectStore
+from axiom.sandbox import GeneratorResult, run_generator
+from axiom.svg_check import check_svg
+
+logger = logging.getLogger(__name__)
+
+JobState = Literal["running", "done", "failed", "cancelled"]
+Phase = Literal["starting", "thinking", "writing", "running", "checking", "estimating", "done"]
+Parent = int | Literal["latest"] | None
+
+MAX_REFERENCED = 3  # other iterations "#n" mentioned in a request that are sent along
+REASONING_TAIL = 4000  # reasoning sent with live snapshots
+MAX_REASONING_CHARS = 2_000_000  # reasoning stored with an iteration
+
+
+class DesignBusy(Exception):
+    pass
+
+
+@dataclass
+class DesignJob:
+    id: str
+    slug: str
+    request: str
+    model: str | None = None
+    state: JobState = "running"
+    phase: Phase = "starting"
+    attempt: int = 0
+    max_attempts: int = 1
+    started: float = field(default_factory=time.time)
+    finished: float | None = None
+    reply: str = ""  # current attempt's reply so far (streamed)
+    reasoning: str = ""  # tail of the current attempt's reasoning output
+    iterations: list[int] = field(default_factory=list)
+    messages: list[int] = field(default_factory=list)
+    error: str | None = None
+    version: int = 0
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "slug": self.slug,
+            "request": self.request,
+            "model": self.model,
+            "state": self.state,
+            "phase": self.phase,
+            "attempt": self.attempt,
+            "max_attempts": self.max_attempts,
+            "started": self.started,
+            "finished": self.finished,
+            "elapsed_s": round((self.finished or time.time()) - self.started, 1),
+            "reply": self.reply,
+            "reasoning": self.reasoning[-REASONING_TAIL:],
+            "iterations": list(self.iterations),
+            "messages": list(self.messages),
+            "error": self.error,
+            "version": self.version,
+        }
+
+
+class DesignManager:
+    def __init__(
+        self,
+        store: ProjectStore,
+        settings: Callable[[], Settings],
+        estimate: Callable[[str], Estimate] | None = None,
+        client_factory: Callable[[Settings], LLMClient] | None = None,
+        run: Callable[..., GeneratorResult] = run_generator,
+    ) -> None:
+        self.store = store
+        self._settings = settings
+        self._estimate = estimate
+        self._client_factory = client_factory or (lambda s: create_client(s.llm))
+        self._run = run
+        self._jobs: dict[str, DesignJob] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self._lock = threading.Lock()
+        self._changed = threading.Condition(self._lock)
+        self._ids = itertools.count(1)
+
+    # --- public -------------------------------------------------------------------------
+
+    def start(
+        self, slug: str, text: str, parent: Parent = "latest", model: str | None = None
+    ) -> DesignJob:
+        project = self.store.get(slug)  # 404 before anything else
+        if parent not in ("latest", None):
+            self.store.iteration(slug, parent)  # type: ignore[arg-type]
+        settings = self._settings()
+        with self._lock:
+            current = self._jobs.get(slug)
+            if current is not None and current.state == "running":
+                raise DesignBusy(f"{slug}: The Robot is still working on the previous request")
+            job = DesignJob(
+                id=f"d{next(self._ids)}",
+                slug=slug,
+                request=text,
+                model=model,
+                max_attempts=1 + settings.design.max_repairs,
+            )
+            self._jobs[slug] = job
+            thread = threading.Thread(
+                target=self._run_job,
+                args=(job, project, parent, settings),
+                name=f"design-{slug}",
+                daemon=True,
+            )
+            self._threads[slug] = thread
+        thread.start()
+        return job
+
+    def job(self, slug: str) -> DesignJob | None:
+        with self._lock:
+            return self._jobs.get(slug)
+
+    def snapshot(self, slug: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(slug)
+            return job.snapshot() if job else None
+
+    def cancel(self, slug: str) -> DesignJob | None:
+        with self._lock:
+            job = self._jobs.get(slug)
+            if job is not None and job.state == "running":
+                job.cancel.set()
+            return job
+
+    def wait_change(self, slug: str, version: int, timeout: float) -> None:
+        """Block until the slug's job changes past ``version`` (or the timeout passes)."""
+        with self._changed:
+            self._changed.wait_for(
+                lambda: (job := self._jobs.get(slug)) is not None and job.version != version,
+                timeout=timeout,
+            )
+
+    def wait(self, slug: str, timeout: float | None = None) -> bool:
+        thread = self._threads.get(slug)
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+    # --- job ----------------------------------------------------------------------------
+
+    def _update(self, job: DesignJob, **changes: Any) -> None:
+        with self._changed:
+            for key, value in changes.items():
+                setattr(job, key, value)
+            job.version += 1
+            self._changed.notify_all()
+
+    def _append(self, job: DesignJob, reply: str = "", reasoning: str = "") -> None:
+        with self._changed:
+            job.reply += reply
+            job.reasoning = (job.reasoning + reasoning)[-REASONING_TAIL * 2 :]
+            job.version += 1
+            self._changed.notify_all()
+
+    def _run_job(
+        self, job: DesignJob, project: Project, parent: Parent, settings: Settings
+    ) -> None:
+        try:
+            self._turn(job, project, parent, settings)
+            self._update(job, state="done", phase="done", finished=time.time())
+        except LLMCancelled:
+            self._system(job, f"Stopped by {settings.persona.artist_name}.")
+            self._update(job, state="cancelled", phase="done", finished=time.time())
+        except LLMError as exc:
+            self._system(job, f"LLM error: {exc}")
+            self._update(job, state="failed", phase="done", error=str(exc), finished=time.time())
+        except Exception as exc:
+            logger.exception("design job %s failed", job.id)
+            self._system(job, f"Internal error: {exc}")
+            self._update(job, state="failed", phase="done", error=str(exc), finished=time.time())
+
+    def _system(self, job: DesignJob, text: str) -> None:
+        try:
+            message = self.store.add_message(job.slug, "system", text)
+            self._update(job, messages=[*job.messages, message.id])
+        except Exception:
+            logger.exception("cannot store system message for %s", job.slug)
+
+    def _turn(self, job: DesignJob, project: Project, parent: Parent, settings: Settings) -> None:
+        persona, design = settings.persona, settings.design
+        client = self._client_factory(settings)
+        model = resolve_model(client, settings.llm, job.model)
+        self._update(job, model=model)
+        model_settings = settings.llm.for_model(model)
+        machine = model_info(settings.plotter.model)
+
+        history = self.store.conversation(job.slug)[-design.history_messages :]
+        if parent == "latest":
+            parent = self._latest_ok(job.slug)
+        artist = self.store.add_message(job.slug, "artist", job.request, iteration=parent)
+        self._update(job, messages=[*job.messages, artist.id])
+
+        messages: list[ChatMessage] = [
+            {"role": "system", "content": prompts.system_prompt(project, persona, design, machine)},
+            *_history(history),
+            {
+                "role": "user",
+                "content": prompts.turn_message(
+                    persona.artist_name, self._context(job.slug, parent, job.request), job.request
+                ),
+            },
+        ]
+
+        base = parent
+        iteration: Iteration | None = None
+        error: str | None = None
+        for attempt in range(1, job.max_attempts + 1):
+            if job.cancel.is_set():
+                raise LLMCancelled("cancelled")
+            self._update(job, attempt=attempt, phase="thinking", reply="", reasoning="")
+            raw, reasoning = self._ask(job, client, messages, model, model_settings)
+            reply = parse_reply(raw)
+            if reply.script is None:
+                message = self.store.add_message(
+                    job.slug, "robot", reply.text or raw.strip() or "(no answer)", model=model
+                )
+                self._update(job, messages=[*job.messages, message.id])
+                return
+            iteration, error = self._make_iteration(
+                job, project, reply, reasoning, base, artist, model, machine
+            )
+            text = reply.text or reply.summary or f"Iteration #{iteration.number}."
+            message = self.store.add_message(
+                job.slug, "robot", text, iteration=iteration.number, model=model
+            )
+            self._update(
+                job,
+                iterations=[*job.iterations, iteration.number],
+                messages=[*job.messages, message.id],
+            )
+            if error is None:
+                return
+            if attempt == job.max_attempts:
+                break
+            messages += [
+                {"role": "assistant", "content": raw},
+                {"role": "user", "content": prompts.repair_message(iteration.number, error)},
+            ]
+            base = iteration.number
+        # Out of attempts: report and wait for The Artist.
+        assert iteration is not None
+        last_line = ((error or "").strip().splitlines() or ["unknown error"])[-1].rstrip()
+        tries = "1 attempt" if job.max_attempts == 1 else f"{job.max_attempts} attempts"
+        stop = "" if last_line.endswith((".", "!", "?")) else "."
+        message = self.store.add_message(
+            job.slug,
+            "robot",
+            f"Iteration #{iteration.number} still fails after {tries}: {last_line}{stop} "
+            f"How should {persona.robot_name} continue, {persona.artist_name}?",
+            iteration=iteration.number,
+            model=model,
+        )
+        self._update(job, messages=[*job.messages, message.id], error=last_line)
+
+    def _ask(
+        self,
+        job: DesignJob,
+        client: LLMClient,
+        messages: list[ChatMessage],
+        model: str,
+        model_settings: Any,
+    ) -> tuple[str, str]:
+        """One LLM answer, streamed into the job; returns (answer, reasoning)."""
+        parts: list[str] = []
+        thinking: list[str] = []
+        for chunk in client.chat(messages, model, model_settings, cancel=job.cancel):
+            if chunk.reasoning:
+                thinking.append(chunk.reasoning)
+            if chunk.content:
+                parts.append(chunk.content)
+                if job.phase != "writing":
+                    self._update(job, phase="writing")
+            self._append(job, chunk.content, chunk.reasoning)
+        return "".join(parts), "".join(thinking)[:MAX_REASONING_CHARS]
+
+    def _make_iteration(
+        self,
+        job: DesignJob,
+        project: Project,
+        reply: Reply,
+        reasoning: str,
+        parent: int | None,
+        artist: Message,
+        model: str,
+        machine: ModelInfo,
+    ) -> tuple[Iteration, str | None]:
+        """Run the script and store the result as an iteration; returns it and its error."""
+        assert reply.script is not None
+        design = self._settings().design
+        self._update(job, phase="running")
+        result = self._run(
+            reply.script,
+            project.size.width_mm,
+            project.size.height_mm,
+            [t.model_dump(mode="json") for t in project.tools],
+            timeout_s=design.generator_timeout_s,
+            memory_mb=design.generator_memory_mb,
+            os_sandbox=design.os_sandbox,
+        )
+        error = result.error if not result.ok else None
+        check = estimate = None
+        if result.ok and result.svg is not None:
+            self._update(job, phase="checking")
+            checked = check_svg(result.svg, machine)
+            check = checked.to_dict()
+            check["warnings"] = [*checked.warnings, *_layer_warnings(result.stats, project)]
+            if not checked.ok:
+                error = "The SVG fails the plotter check: " + "; ".join(checked.errors)
+            elif self._estimate is not None:
+                self._update(job, phase="estimating")
+                estimate = _estimate_dict(self._estimate, result.svg, job.slug)
+        stats = dict(result.stats) if result.stats else None
+        if result.log.strip():
+            stats = {**(stats or {}), "log": result.log[-2000:]}
+        iteration = self.store.add_iteration(
+            job.slug,
+            generator=reply.script,
+            svg=result.svg,
+            parent=parent,
+            summary=reply.summary,
+            message=artist.id,
+            error=error,
+            check=check,
+            estimate=estimate,
+            reasoning=reasoning.strip() or None,
+            model=model,
+            stats=stats,
+        )
+        return iteration, error
+
+    # --- context ------------------------------------------------------------------------
+
+    def _latest_ok(self, slug: str) -> int | None:
+        ok = [i.number for i in self.store.iterations(slug) if i.status == "ok"]
+        return ok[-1] if ok else None
+
+    def _context(self, slug: str, parent: int | None, request: str) -> list[str]:
+        """The working iteration's script, plus other iterations the request mentions."""
+        numbers = [parent] if parent is not None else []
+        for found in re.findall(r"#(\d+)", request):
+            n = int(found)
+            if n not in numbers and len(numbers) <= MAX_REFERENCED:
+                numbers.append(n)
+        parts = []
+        for n in numbers:
+            try:
+                iteration = self.store.iteration(slug, n)
+                script = self.store.iteration_file(slug, n, "generator").read_text()
+            except Exception:
+                continue
+            note = ""
+            if iteration.status == "error" and iteration.error:
+                note = f"It failed: {iteration.error.strip().splitlines()[-1]}"
+            elif iteration.check and iteration.check.get("warnings"):
+                note = "Check warnings: " + "; ".join(iteration.check["warnings"])
+            label = "the current iteration" if n == parent else "mentioned"
+            parts.append(
+                f"({label}) " + prompts.iteration_context(n, iteration.summary, script, note)
+            )
+        if parent is None and self.store.iterations(slug):
+            parts.insert(0, "Start a new design (not based on an earlier iteration).")
+        return parts
+
+
+def _layer_warnings(stats: dict[str, Any], project: Project) -> list[str]:
+    tools = {t.layer for t in project.tools}
+    used = [int(layer["layer"]) for layer in stats.get("layers", []) if layer.get("paths")]
+    return [
+        f"layer {n} has no tool in the project (it is drawn in black, 0.5 mm)"
+        for n in used
+        if n not in tools
+    ]
+
+
+def _history(messages: list[Message]) -> list[ChatMessage]:
+    out: list[ChatMessage] = []
+    for message in messages:
+        text = message.text
+        if message.iteration is not None and message.role == "robot":
+            text = f"[iteration #{message.iteration}] {text}"
+        if message.role == "artist":
+            out.append({"role": "user", "content": text})
+        elif message.role == "robot":
+            out.append({"role": "assistant", "content": text})
+        else:
+            out.append({"role": "user", "content": f"(note from the app) {text}"})
+    return out
+
+
+def _estimate_dict(
+    estimate: Callable[[str], Estimate], svg: str, slug: str
+) -> dict[str, Any] | None:
+    try:
+        est = estimate(svg)
+    except Exception:
+        logger.exception("estimate failed for %s", slug)
+        return None
+    return {
+        "time_s": round(est.time_s, 1),
+        "total_mm": round(est.total_mm, 1),
+        "pendown_mm": round(est.pendown_mm, 1),
+        "pen_lifts": est.pen_lifts,
+    }

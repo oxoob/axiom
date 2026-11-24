@@ -208,6 +208,11 @@ def iteration_generator(slug: str, number: int, store: Store) -> FileResponse:
     return _file(store.iteration_file(slug, number, "generator"), "text/plain; charset=utf-8")
 
 
+@router.get("/{slug}/iterations/{number}/reasoning.txt")
+def iteration_reasoning(slug: str, number: int, store: Store) -> FileResponse:
+    return _file(store.iteration_file(slug, number, "reasoning"), "text/plain; charset=utf-8")
+
+
 @router.get("/{slug}/iterations/{number}/preview.png")
 def iteration_preview(slug: str, number: int, store: Store) -> FileResponse:
     return _file(store.iteration_file(slug, number, "preview"), "image/png")

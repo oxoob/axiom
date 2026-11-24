@@ -8,6 +8,7 @@ Every setting has a default, so a missing or partial config file is fine.
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -46,10 +47,70 @@ class PlotterSettings(_Section):
     port: str | None = None  # USB serial port or machine nickname; None = first plotter found
 
 
+class ModelSettings(_Section):
+    """Per-model request settings; None = use the LLM section's value or the server default."""
+
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=256, le=200_000)
+    # Extra fields sent with every request for this model, for server-specific options,
+    # e.g. {"chat_template_kwargs": {"enable_thinking": false}}.
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class LLMSettings(_Section):
+    # "openai" = any OpenAI-compatible server (oMLX, Ollama, LM Studio, llama.cpp, cloud APIs);
+    # "fake" = built-in canned answers, for tests and demos without a model.
+    backend: Literal["openai", "fake"] = "openai"
+    base_url: str = "http://127.0.0.1:8000/v1"
+    # Sent as a bearer token; the environment variable AXIOM_LLM_API_KEY overrides it.
+    api_key: str | None = None
+    # Default model; None = the first model the server lists. The Design Area can pick another.
+    model: str | None = None
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int = Field(default=16_000, ge=256, le=200_000)
+    timeout_s: float = Field(default=600, gt=0)  # per request; local models can be slow
+    models: dict[str, ModelSettings] = Field(default_factory=dict)
+
+    def for_model(self, model: str) -> ModelSettings:
+        """Effective settings for one model: its own entry, falling back to this section."""
+        own = self.models.get(model, ModelSettings())
+        return ModelSettings(
+            temperature=own.temperature if own.temperature is not None else self.temperature,
+            max_tokens=own.max_tokens or self.max_tokens,
+            extra=own.extra,
+        )
+
+
+class PersonaSettings(_Section):
+    """How the LLM refers to itself and to the user."""
+
+    robot_name: str = Field(default="The Robot", min_length=1, max_length=60)
+    robot_pronouns: str = Field(default="it/its", min_length=1, max_length=30)
+    artist_name: str = Field(default="The Artist", min_length=1, max_length=60)
+    artist_pronouns: str = Field(default="he/him", min_length=1, max_length=30)
+
+
+class DesignSettings(_Section):
+    # Automatic repair attempts after a generator fails or its SVG fails the check; after
+    # that The Robot reports the problem and waits for The Artist.
+    max_repairs: int = Field(default=2, ge=0, le=5)
+    # Limits for one generator run in the sandbox.
+    generator_timeout_s: float = Field(default=30, gt=0, le=600)
+    generator_memory_mb: int = Field(default=1024, ge=64, le=16_384)
+    # macOS sandbox-exec around the generator (no network, no writes, no home folder):
+    # auto = use it when available, required = refuse to run without it, off = never.
+    os_sandbox: Literal["auto", "required", "off"] = "auto"
+    # Conversation messages sent to the LLM as history (the newest ones).
+    history_messages: int = Field(default=24, ge=2, le=500)
+
+
 class Settings(_Section):
     home: Path = DEFAULT_HOME
     server: ServerSettings = ServerSettings()
     plotter: PlotterSettings = PlotterSettings()
+    llm: LLMSettings = LLMSettings()
+    persona: PersonaSettings = PersonaSettings()
+    design: DesignSettings = DesignSettings()
 
     @property
     def config_file(self) -> Path:
@@ -64,25 +125,66 @@ def axiom_home() -> Path:
     return Path(os.environ.get("AXIOM_HOME", str(DEFAULT_HOME))).expanduser()
 
 
+def read_config(config_file: Path) -> dict[str, Any]:
+    if not config_file.exists():
+        return {}
+    loaded = yaml.safe_load(config_file.read_text()) or {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"{config_file}: expected a mapping at the top level")
+    return loaded
+
+
+def _override(data: dict[str, Any], section: str, key: str, env: str, config_file: Path) -> None:
+    value = os.environ.get(env)
+    if not value:
+        return
+    current = data.get(section) or {}
+    if not isinstance(current, dict):
+        raise ValueError(f"{config_file}: {section!r} must be a mapping")
+    data[section] = {**current, key: value}
+
+
 def load_settings(home: Path | None = None) -> Settings:
     """Load settings from ``<home>/config.yaml``, falling back to defaults."""
     home = (home or axiom_home()).expanduser()
-    data: dict[str, Any] = {}
     config_file = home / CONFIG_FILENAME
-    if config_file.exists():
-        loaded = yaml.safe_load(config_file.read_text()) or {}
-        if not isinstance(loaded, dict):
-            raise ValueError(f"{config_file}: expected a mapping at the top level")
-        data = loaded
+    data = read_config(config_file)
     data.pop("home", None)  # the home directory is never read from the file itself
-    # AXIOM_PLOTTER_BACKEND overrides the file, e.g. `simulated` for local development.
-    backend = os.environ.get("AXIOM_PLOTTER_BACKEND")
-    if backend:
-        plotter = data.get("plotter") or {}
-        if not isinstance(plotter, dict):
-            raise ValueError(f"{config_file}: 'plotter' must be a mapping")
-        data["plotter"] = {**plotter, "backend": backend}
+    # Environment overrides, e.g. AXIOM_PLOTTER_BACKEND=simulated for local development.
+    _override(data, "plotter", "backend", "AXIOM_PLOTTER_BACKEND", config_file)
+    _override(data, "llm", "backend", "AXIOM_LLM_BACKEND", config_file)
+    _override(data, "llm", "api_key", "AXIOM_LLM_API_KEY", config_file)
     return Settings(home=home, **data)
+
+
+SAVABLE_SECTIONS = ("llm", "persona", "design")
+
+
+def save_section(home: Path, section: str, values: BaseModel) -> None:
+    """Replace one section of ``<home>/config.yaml``; the other sections are kept as they are.
+
+    The file is rewritten, so comments in it are lost. Values that only come from the
+    environment (AXIOM_LLM_API_KEY, ...) are the caller's business: pass what should be stored.
+    """
+    if section not in SAVABLE_SECTIONS:
+        raise ValueError(f"section {section!r} cannot be saved")
+    config_file = home / CONFIG_FILENAME
+    data = read_config(config_file)
+    data[section] = values.model_dump(mode="json", exclude_defaults=True)
+    if not data[section]:
+        del data[section]
+    Settings(home=home, **data)  # never write a file that would not load
+    home.mkdir(parents=True, exist_ok=True)
+    text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    fd, tmp = tempfile.mkstemp(dir=home, prefix=f".{CONFIG_FILENAME}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o600)  # may hold an API key
+        os.replace(tmp, config_file)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def ensure_dirs(settings: Settings) -> None:

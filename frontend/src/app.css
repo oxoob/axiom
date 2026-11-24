@@ -88,6 +88,10 @@ main {
   padding: 1rem;
 }
 
+main.wide {
+  max-width: 100rem;
+}
+
 .muted {
   color: var(--muted);
 }

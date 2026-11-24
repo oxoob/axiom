@@ -99,7 +99,7 @@
       </p>
     </div>
     <div class="buttons">
-      <button disabled title="The Design Area (the conversation with The Robot) comes next">Open in Design</button>
+      <button class="primary" onclick={() => go(`design/${slug}`)}>Open in Design</button>
       <button onclick={() => go(`projects/${slug}/edit`)}>Edit</button>
       <button class="danger" onclick={remove} disabled={busy}>Delete</button>
     </div>
@@ -112,7 +112,7 @@
       <section class="card">
         <h3>Iterations <span class="muted small">{project.iterations.length}</span></h3>
         {#if iterations.length === 0}
-          <p class="muted small">No iterations yet. They are created in the Design Area.</p>
+          <p class="muted small">No iterations yet. They are created in the <a href="#/design/{slug}">Design Area</a>.</p>
         {/if}
         <ol class="iterations">
           {#each iterations as it (it.number)}
@@ -154,11 +154,14 @@
                 <p class="muted small">{formatDate(it.created)}</p>
                 <div class="buttons">
                   {#if it.has_svg}
-                    <button onclick={() => plot(it)} disabled={busy || !it.check?.ok}>Plot</button>
-                    <button onclick={() => finalize(it)} disabled={busy || final}>Make final</button>
+                    <button onclick={() => plot(it)} disabled={busy || !it.check?.ok || it.status !== 'ok'}>Plot</button>
+                    <button onclick={() => finalize(it)} disabled={busy || final || it.status !== 'ok'}>Make final</button>
                     <a class="button" href={projectUrls.iterationSvg(slug, it.number)} target="_blank" rel="noopener">SVG</a>
                   {/if}
                   <a class="button" href={projectUrls.iterationGenerator(slug, it.number)} target="_blank" rel="noopener">Generator</a>
+                  {#if it.has_reasoning}
+                    <a class="button" href={projectUrls.iterationReasoning(slug, it.number)} target="_blank" rel="noopener">Reasoning</a>
+                  {/if}
                 </div>
               </div>
             </li>

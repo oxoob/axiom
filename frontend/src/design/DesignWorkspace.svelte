@@ -1,0 +1,656 @@
+<script lang="ts">
+  import {
+    config,
+    design,
+    formatDate,
+    formatDuration,
+    formatLength,
+    projects,
+    projectUrls,
+    subscribeDesign,
+    type DesignJob,
+    type Iteration,
+    type Message,
+    type ModelList,
+    type Parent,
+    type Project,
+  } from '../api'
+  import { handoff } from '../handoff.svelte'
+  import { go } from '../router.svelte'
+  import SvgViewer from './SvgViewer.svelte'
+
+  let { slug }: { slug: string } = $props()
+
+  const MODEL_KEY = 'axiom.design.model'
+  const PHASES: Record<string, string> = {
+    starting: 'Starting…',
+    thinking: 'Thinking…',
+    writing: 'Writing…',
+    running: 'Running the generator…',
+    checking: 'Checking the SVG…',
+    estimating: 'Estimating the plot…',
+    done: 'Done',
+  }
+
+  let project = $state<Project | null>(null)
+  let messages = $state<Message[]>([])
+  let job = $state<DesignJob>({ state: 'idle' })
+  let models = $state<ModelList | null>(null)
+  let model = $state<string | null>(readStored(MODEL_KEY))
+  let parent = $state<Parent>('latest')
+  let selected = $state<number | null>(null)
+  let text = $state('')
+  let error = $state<string | null>(null)
+  let notice = $state<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  // The text panel under the iteration: its generator script or the LLM's reasoning.
+  let panel = $state<'generator' | 'reasoning' | null>(null)
+  let panelText = $state<string | null>(null)
+  let chat: HTMLDivElement | undefined = $state()
+
+  const running = $derived(job.state === 'running')
+  const iterations = $derived(project?.iterations ?? [])
+  const newestFirst = $derived([...iterations].reverse())
+  const current = $derived(iterations.find((i) => i.number === selected) ?? null)
+  const latestOk = $derived([...iterations].reverse().find((i) => i.status === 'ok') ?? null)
+  let persona = $state({ robot: 'The Robot', artist: 'The Artist' })
+  const robot = $derived(persona.robot)
+  const modelChoices = $derived.by(() => {
+    const list = models?.models ?? []
+    return model && !list.includes(model) ? [model, ...list] : list
+  })
+  const effectiveModel = $derived(model ?? models?.default ?? models?.models[0] ?? null)
+
+  function readStored(key: string): string | null {
+    try {
+      return localStorage.getItem(key)
+    } catch {
+      return null
+    }
+  }
+
+  function store(key: string, value: string | null) {
+    try {
+      if (value) localStorage.setItem(key, value)
+      else localStorage.removeItem(key)
+    } catch {
+      /* private mode: the choice is just not remembered */
+    }
+  }
+
+  async function load() {
+    try {
+      const [p, m] = await Promise.all([projects.get(slug), projects.conversation(slug)])
+      const known = new Set(project?.iterations.map((i) => i.number) ?? [])
+      const fresh = p.iterations.filter((i) => !known.has(i.number))
+      project = p
+      messages = m
+      error = null
+      // Show the newest iteration on load, and whenever new ones arrive.
+      if (selected == null || (known.size && fresh.length)) selected = p.iterations.at(-1)?.number ?? null
+      scrollChat()
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e)
+    }
+  }
+
+  async function loadModels() {
+    try {
+      models = await design.models()
+      if (model && !models.models.includes(model) && !models.error) {
+        model = null // not on this host's server: back to the default
+        store(MODEL_KEY, null)
+      }
+    } catch (e) {
+      models = { backend: '?', base_url: '?', default: null, models: [], error: String(e) }
+    }
+  }
+
+  $effect(() => {
+    const s = slug
+    selected = null
+    project = null
+    load()
+    loadModels()
+    config
+      .get()
+      .then((c) => (persona = { robot: c.persona.robot_name, artist: c.persona.artist_name }))
+      .catch(() => {})
+    let seen = ''
+    return subscribeDesign(s, (snapshot) => {
+      job = snapshot
+      // Reload when the job stored something new or ended.
+      const key = `${snapshot.id}:${snapshot.state}:${snapshot.messages?.length}:${snapshot.iterations?.length}`
+      if (key !== seen) {
+        const first = seen === ''
+        seen = key
+        if (!first) load()
+      }
+      if (snapshot.state === 'running') scrollChat()
+    })
+  })
+
+  function scrollChat() {
+    requestAnimationFrame(() => chat?.scrollTo({ top: chat.scrollHeight }))
+  }
+
+  $effect(() => {
+    const it = current
+    const kind = panel
+    panelText = null
+    if (!it || !kind) return
+    if (kind === 'reasoning' && !it.has_reasoning) {
+      panelText = 'No reasoning stored for this iteration: the model sent none, or the iteration is older than this feature.'
+      return
+    }
+    let stale = false
+    const url =
+      kind === 'generator'
+        ? projectUrls.iterationGenerator(slug, it.number)
+        : projectUrls.iterationReasoning(slug, it.number)
+    fetch(url)
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((t) => {
+        if (!stale) panelText = t
+      })
+      .catch((e) => {
+        if (!stale) panelText = `Could not load: ${e instanceof Error ? e.message : String(e)}`
+      })
+    return () => {
+      stale = true
+    }
+  })
+
+  async function send() {
+    const request = text.trim()
+    if (!request || running) return
+    notice = null
+    try {
+      job = await design.start(slug, request, parent, model)
+      text = ''
+      parent = 'latest'
+      await load()
+    } catch (e) {
+      notice = { kind: 'error', text: e instanceof Error ? e.message : String(e) }
+    }
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      send()
+    }
+  }
+
+  async function stop() {
+    job = await design.cancel(slug)
+  }
+
+  function chooseModel(value: string) {
+    model = value || null
+    store(MODEL_KEY, model)
+  }
+
+  function parentValue(p: Parent): string {
+    return p === null ? 'fresh' : String(p)
+  }
+
+  function setParent(value: string) {
+    parent = value === 'fresh' ? null : value === 'latest' ? 'latest' : Number(value)
+  }
+
+  async function plot(it: Iteration) {
+    try {
+      const svg = await projects.iterationSvgText(slug, it.number)
+      handoff.artwork = { name: `${project?.title ?? slug} #${it.number}`, svg }
+      go('plot')
+    } catch (e) {
+      notice = { kind: 'error', text: `Plot: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  async function finalize(it: Iteration) {
+    try {
+      project = await projects.finalize(slug, it.number)
+      notice = { kind: 'ok', text: `Iteration #${it.number} is now the final artwork.` }
+    } catch (e) {
+      notice = { kind: 'error', text: `Make final: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  function firstLine(s: string | null): string {
+    return (s ?? '').trim().split('\n').at(-1) ?? ''
+  }
+</script>
+
+{#if error}
+  <p class="msg error">Could not load the project: {error}</p>
+{:else if !project}
+  <p class="muted">Loading…</p>
+{:else}
+  <div class="top">
+    <div>
+      <h3 class="title">{project.title}</h3>
+      <p class="muted small">
+        {project.size.width_mm} × {project.size.height_mm} mm · {project.surface} ·
+        {project.tools.length} layer{project.tools.length === 1 ? '' : 's'} ·
+        <a href="#/projects/{slug}">project page</a>
+      </p>
+    </div>
+    <label class="model small">
+      <span class="muted">Model</span>
+      <select value={model ?? ''} onchange={(e) => chooseModel(e.currentTarget.value)} disabled={running}>
+        <option value="">Default{models?.default ? ` (${models.default})` : ''}</option>
+        {#each modelChoices as m (m)}<option value={m}>{m}</option>{/each}
+      </select>
+    </label>
+  </div>
+  {#if models?.error}
+    <p class="msg warning small">
+      LLM server: {models.error}. Check the <a href="#/config">configuration</a>.
+    </p>
+  {/if}
+  {#if notice}<p class="msg {notice.kind}" role="status">{notice.text}</p>{/if}
+
+  <div class="workspace">
+    <section class="card conversation">
+      <h3>Conversation</h3>
+      <div class="chat" bind:this={chat}>
+        {#if messages.length === 0 && !running}
+          <p class="muted small">
+            Describe the artwork to {robot}: shapes, density, layers, mood. Each answer with a
+            drawing becomes a numbered iteration.
+          </p>
+        {/if}
+        {#each messages as m (m.id)}
+          <div class="bubble {m.role}">
+            {#if m.role !== 'system'}<span class="who">{m.role === 'artist' ? persona.artist : robot}</span>{/if}
+            <span class="text">{m.text}</span>
+            {#if m.iteration != null}
+              <button class="chip" class:active={selected === m.iteration} onclick={() => (selected = m.iteration)}>
+                {m.role === 'artist' ? `on #${m.iteration}` : `#${m.iteration}`}
+              </button>
+            {/if}
+          </div>
+        {/each}
+        {#if running}
+          <div class="bubble robot live" aria-live="polite">
+            <span class="who">
+              {robot} · {PHASES[job.phase ?? 'starting']}
+              {#if (job.attempt ?? 1) > 1}<span class="badge paused">repair {job.attempt! - 1} of {job.max_attempts! - 1}</span>{/if}
+              <span class="muted">{formatDuration(job.elapsed_s)}</span>
+            </span>
+            {#if job.reasoning}
+              <details class="reasoning">
+                <summary class="small muted">Thinking</summary>
+                <pre>{job.reasoning}</pre>
+              </details>
+            {/if}
+            {#if job.reply}<pre class="stream">{job.reply}</pre>{/if}
+          </div>
+        {/if}
+      </div>
+
+      <div class="compose">
+        <textarea
+          bind:value={text}
+          onkeydown={onKey}
+          rows="3"
+          placeholder="Message {robot}… (Enter sends, Shift+Enter: new line, #n refers to an iteration)"
+          disabled={running}
+        ></textarea>
+        <div class="compose-bar">
+          <label class="small">
+            <span class="muted">Based on</span>
+            <select value={parentValue(parent)} onchange={(e) => setParent(e.currentTarget.value)} disabled={running}>
+              <option value="latest">latest{latestOk ? ` (#${latestOk.number})` : ''}</option>
+              <option value="fresh">fresh start</option>
+              {#each newestFirst as it (it.number)}
+                <option value={String(it.number)}>#{it.number}{it.status === 'error' ? ' (failed)' : ''}{it.summary ? ` — ${it.summary}` : ''}</option>
+              {/each}
+            </select>
+          </label>
+          {#if running}
+            <button class="danger" onclick={stop}>Stop</button>
+          {:else}
+            <button class="primary" onclick={send} disabled={!text.trim() || !effectiveModel}>Send</button>
+          {/if}
+        </div>
+        {#if job.state === 'failed' && job.error}<p class="msg error small">{job.error}</p>{/if}
+      </div>
+    </section>
+
+    <section class="card artwork">
+      <h3>
+        {#if current}Iteration #{current.number}{:else}Artwork{/if}
+        {#if current?.status === 'error'}<span class="badge error">failed</span>{/if}
+        {#if current && project.final_iteration === current.number}<span class="badge final">final</span>{/if}
+      </h3>
+      <SvgViewer
+        url={current?.has_svg ? projectUrls.iterationSvg(slug, current.number) : null}
+        surface={project.surface}
+        emptyText={current ? 'The generator failed: no drawing.' : 'No drawing yet: send The Robot a request.'}
+      />
+
+      {#if current}
+        <div class="details">
+          {#if current.summary}<p class="summary">{current.summary}</p>{/if}
+          <p class="muted small">
+            {#if current.parent != null}
+              based on <button class="link" onclick={() => (selected = current.parent)}>#{current.parent}</button>
+            {:else}fresh start{/if}
+            · {formatDate(current.created)}{#if current.model} · {current.model}{/if}
+          </p>
+          {#if current.error}<pre class="msg error small error-text">{current.error}</pre>{/if}
+          {#if current.estimate}
+            <p class="small">
+              Plot: {formatDuration(current.estimate.time_s)} · {formatLength(current.estimate.pendown_mm)} drawing ·
+              {current.estimate.pen_lifts} pen lifts
+            </p>
+          {/if}
+          {#if current.stats?.layers}
+            <p class="muted small">
+              {#each current.stats.layers as l, i}{i ? ' · ' : ''}layer {l.layer}: {l.paths} paths, {formatLength(l.length_mm)}{/each}
+              {#if current.stats.clipped}· {current.stats.clipped} clipped at the edge{/if}
+            </p>
+          {/if}
+          {#if current.check?.warnings.length}
+            {#each current.check.warnings as w}<p class="msg warning small">{w}</p>{/each}
+          {/if}
+          <div class="buttons">
+            <button onclick={() => (parent = current.number)} disabled={running || parent === current.number}
+              title="The next message builds on this iteration">Continue from #{current.number}</button>
+            {#if current.has_svg && current.status === 'ok'}
+              <button onclick={() => plot(current)} disabled={!current.check?.ok}>Plot</button>
+              <button onclick={() => finalize(current)} disabled={project.final_iteration === current.number}>Make final</button>
+              <a class="button" href={projectUrls.iterationSvg(slug, current.number)} target="_blank" rel="noopener">SVG</a>
+            {/if}
+            <button onclick={() => (panel = panel === 'generator' ? null : 'generator')}
+              aria-pressed={panel === 'generator'}>Generator</button>
+            <button onclick={() => (panel = panel === 'reasoning' ? null : 'reasoning')}
+              aria-pressed={panel === 'reasoning'} title="What the model thought while making this iteration"
+              >Reasoning</button>
+          </div>
+          {#if panel}
+            <pre class="code" class:prose={panel === 'reasoning'}>{panelText ?? 'Loading…'}</pre>
+          {/if}
+        </div>
+      {/if}
+
+      {#if newestFirst.length}
+        <ol class="strip" aria-label="Iterations">
+          {#each newestFirst as it (it.number)}
+            <li>
+              <button class="thumb" class:active={selected === it.number} class:failed={it.status === 'error'}
+                onclick={() => (selected = it.number)} title={it.summary || firstLine(it.error)}>
+                {#if it.has_svg}
+                  <img src={projectUrls.iterationSvg(slug, it.number)} alt="" loading="lazy" />
+                {:else}
+                  <span class="none">✕</span>
+                {/if}
+                <span class="num">#{it.number}</span>
+              </button>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+    </section>
+  </div>
+{/if}
+
+<style>
+  .top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 0.5rem 1rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .title {
+    margin: 0;
+    font-size: 1.15rem;
+  }
+
+  .top p {
+    margin: 0;
+  }
+
+  .model {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .model select {
+    max-width: 22rem;
+  }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(20rem, 2fr) minmax(0, 3fr);
+    gap: 1rem;
+    align-items: start;
+  }
+
+  @media (max-width: 900px) {
+    .workspace {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .conversation {
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0.5rem;
+    max-height: calc(100vh - 1rem);
+  }
+
+  .chat {
+    flex: 1;
+    min-height: 16rem;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding-right: 0.25rem;
+  }
+
+  .bubble {
+    max-width: 92%;
+    padding: 0.45rem 0.65rem;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+    font-size: 0.92rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .bubble.artist {
+    align-self: flex-end;
+    background: color-mix(in srgb, var(--accent) 12%, var(--card));
+    border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  }
+
+  .bubble.system {
+    align-self: center;
+    background: none;
+    border-style: dashed;
+    color: var(--muted);
+    font-size: 0.85rem;
+  }
+
+  .who {
+    font-size: 0.75rem;
+    color: var(--muted);
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .chip {
+    align-self: flex-start;
+    font-size: 0.75rem;
+    padding: 0 0.45rem;
+    border-radius: 999px;
+  }
+
+  .chip.active {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  pre {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 0.8rem;
+  }
+
+  .stream {
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+
+  .reasoning pre {
+    max-height: 8rem;
+    overflow-y: auto;
+    color: var(--muted);
+  }
+
+  .compose {
+    margin-top: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .compose textarea {
+    width: 100%;
+    resize: vertical;
+  }
+
+  .compose-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .compose-bar label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+  }
+
+  .compose-bar select {
+    max-width: 16rem;
+  }
+
+  .details {
+    margin-top: 0.5rem;
+  }
+
+  .details p {
+    margin: 0.25rem 0;
+  }
+
+  .summary {
+    font-weight: 500;
+  }
+
+  .error-text {
+    font-family: ui-monospace, monospace;
+    max-height: 12rem;
+    overflow-y: auto;
+  }
+
+  .code {
+    font-family: ui-monospace, monospace;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.5rem;
+    max-height: 24rem;
+    overflow: auto;
+    white-space: pre;
+  }
+
+  .code.prose {
+    font-family: inherit;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  button[aria-pressed='true'] {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  button.link {
+    border: 0;
+    padding: 0;
+    background: none;
+    color: var(--accent);
+    font-size: inherit;
+  }
+
+  .strip {
+    list-style: none;
+    margin: 0.75rem 0 0;
+    padding: 0 0 0.25rem;
+    display: flex;
+    gap: 0.5rem;
+    overflow-x: auto;
+  }
+
+  .thumb {
+    position: relative;
+    width: 5rem;
+    height: 5rem;
+    padding: 0.2rem;
+    background: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .thumb.active {
+    border: 2px solid var(--accent);
+  }
+
+  .thumb.failed {
+    border-color: var(--down);
+  }
+
+  .thumb img {
+    max-width: 100%;
+    max-height: 100%;
+  }
+
+  .thumb .none {
+    color: var(--down);
+  }
+
+  .num {
+    position: absolute;
+    left: 0.15rem;
+    bottom: 0.1rem;
+    font-size: 0.7rem;
+    background: var(--card);
+    color: var(--fg);
+    padding: 0 0.25rem;
+    border-radius: 3px;
+  }
+</style>
