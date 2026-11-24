@@ -227,7 +227,11 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
 - SVGs are served with a Content-Security-Policy that blocks scripts, since they can be LLM-generated.
 - the SVG check warns when width/height are in mm but there is no viewBox (coordinates would then be px, not mm). This mistake showed up in the first live test.
 - API: `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/{slug}`, `GET/PUT …/plot-settings`, `GET/POST …/conversation`, `GET/POST …/iterations`, `GET …/iterations/{n}` and `…/{n}/out.svg|generator.py|preview.png`, `POST …/finalize`, `GET …/final.svg|thumbnail.png`.
-- not yet: the Projects Area UI, and backups of the projects folder.
+- Projects Area UI (`frontend/src/projects/`, hash routes `#/projects`, `#/projects/new`, `#/projects/<slug>`, `#/projects/<slug>/edit`):
+  * list: cards with a cover (thumbnail, else final SVG, else the newest iteration's SVG), size, iteration count and final badge.
+  * new / edit: title, page size presets (A5, A4, A3, Letter, squares, custom) with orientation and a live check against the plotter travel, surface, one tool per layer (kind, name, width, colour, mm per dip), special areas, notes.
+  * project page: iterations newest first with preview, "based on #n" links, status and error, estimate and check warnings; actions Plot (hands the SVG to the Plot Dashboard), Make final, SVG, Generator; final artwork; tools and special areas; the conversation with links to iterations; Edit and Delete (to trash, with confirmation). "Open in Design" is there but disabled until the Design Area exists.
+- not yet: the Design Area (creating iterations through the LLM), applying a project's plot settings when plotting, and backups of the projects folder.
 
 # Initialize a project
 - Set the size

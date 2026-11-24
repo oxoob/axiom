@@ -160,14 +160,23 @@ class ProjectStore:
             except (ProjectError, ValidationError, yaml.YAMLError):
                 logger.exception("skipping unreadable project %s", path.name)
                 continue
+            numbers = self._iteration_numbers(path)
+            with_svg = [
+                n
+                for n in numbers
+                if (path / ITERATIONS_DIR / _iteration_dirname(n) / SVG_FILE).is_file()
+            ]
             summaries.append(
                 ProjectSummary(
                     slug=project.slug,
                     title=project.title,
                     created=project.created,
                     updated=project.updated,
-                    iterations=len(self._iteration_numbers(path)),
+                    size=project.size,
+                    iterations=len(numbers),
+                    latest_svg_iteration=with_svg[-1] if with_svg else None,
                     final_iteration=project.final_iteration,
+                    has_final=(path / FINAL_SVG).is_file(),
                     has_thumbnail=(path / THUMBNAIL).is_file(),
                 )
             )

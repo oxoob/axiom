@@ -94,7 +94,14 @@ export class ApiError extends Error {
 function detailMessage(detail: unknown, fallback: string): string {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
-    return detail.map((d) => (d && typeof d === 'object' && 'msg' in d ? String(d.msg) : String(d))).join('; ')
+    // FastAPI validation errors: [{loc: ['body', 'size', 'width_mm'], msg: '...'}, ...]
+    return detail
+      .map((d) => {
+        if (!d || typeof d !== 'object' || !('msg' in d)) return String(d)
+        const loc = 'loc' in d && Array.isArray(d.loc) ? d.loc.filter((p: unknown) => p !== 'body') : []
+        return loc.length ? `${loc.join('.')}: ${d.msg}` : String(d.msg)
+      })
+      .join('; ')
   }
   if (detail && typeof detail === 'object' && 'check' in detail) {
     const check = (detail as { check: SvgCheck }).check
@@ -128,6 +135,138 @@ export const api = {
   cancel: () => request<PlotterSnapshot>('POST', '/api/plot/cancel'),
   manual: (command: ManualCommand, distance_mm?: number) =>
     request<ManualResponse>('POST', '/api/plotter/manual', { command, distance_mm }),
+}
+
+// --- Projects ---------------------------------------------------------------------------
+
+export interface PageSize {
+  width_mm: number
+  height_mm: number
+}
+
+export interface Tool {
+  layer: number
+  kind: string
+  name: string
+  width_mm: number
+  color: string
+  capacity_mm: number | null
+}
+
+export type SpecialAreaKind = 'paint' | 'water' | 'rag' | 'other'
+
+export interface SpecialArea {
+  name: string
+  kind: SpecialAreaKind
+  x_mm: number | null
+  y_mm: number | null
+  dip_depth: number | null
+}
+
+export interface ProjectInput {
+  title: string
+  size: PageSize
+  surface: string
+  tools: Tool[]
+  special_areas: SpecialArea[]
+  notes: string
+}
+
+export interface ProjectSummary {
+  slug: string
+  title: string
+  created: string
+  updated: string
+  size: PageSize
+  iterations: number
+  latest_svg_iteration: number | null
+  final_iteration: number | null
+  has_final: boolean
+  has_thumbnail: boolean
+}
+
+export interface Iteration {
+  number: number
+  parent: number | null
+  created: string
+  summary: string
+  message: number | null
+  status: 'ok' | 'error'
+  error: string | null
+  check: SvgCheck | null
+  estimate: Estimate | null
+  has_svg: boolean
+  has_preview: boolean
+}
+
+export interface PlotSettings {
+  speed_pendown: number | null
+  speed_penup: number | null
+  pen_pos_up: number | null
+  pen_pos_down: number | null
+  reordering: number | null
+}
+
+export interface Project extends ProjectInput {
+  format: number
+  slug: string
+  created: string
+  updated: string
+  final_iteration: number | null
+  finalized: string | null
+  plot_settings: PlotSettings
+  iterations: Iteration[]
+  messages: number
+  has_final: boolean
+  has_thumbnail: boolean
+}
+
+export interface Message {
+  id: number
+  time: string
+  role: 'artist' | 'robot' | 'system'
+  text: string
+  iteration: number | null
+}
+
+const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`
+
+export const projectUrls = {
+  iterationSvg: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/out.svg`,
+  iterationGenerator: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/generator.py`,
+  iterationPreview: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/preview.png`,
+  finalSvg: (slug: string) => `${projectPath(slug)}/final.svg`,
+  thumbnail: (slug: string) => `${projectPath(slug)}/thumbnail.png`,
+}
+
+/** Best available cover image for a project card, or null. */
+export function coverUrl(p: ProjectSummary): string | null {
+  if (p.has_thumbnail) return projectUrls.thumbnail(p.slug)
+  if (p.has_final) return projectUrls.finalSvg(p.slug)
+  if (p.latest_svg_iteration != null) return projectUrls.iterationSvg(p.slug, p.latest_svg_iteration)
+  return null
+}
+
+export const projects = {
+  list: () => request<ProjectSummary[]>('GET', '/api/projects'),
+  get: (slug: string) => request<Project>('GET', projectPath(slug)),
+  create: (input: ProjectInput) => request<Project>('POST', '/api/projects', input),
+  update: (slug: string, input: Partial<ProjectInput>) => request<Project>('PATCH', projectPath(slug), input),
+  remove: (slug: string) => request<{ deleted: string; recoverable: boolean }>('DELETE', projectPath(slug)),
+  conversation: (slug: string) => request<Message[]>('GET', `${projectPath(slug)}/conversation`),
+  finalize: (slug: string, iteration: number) =>
+    request<Project>('POST', `${projectPath(slug)}/finalize`, { iteration }),
+  async iterationSvgText(slug: string, n: number): Promise<string> {
+    const response = await fetch(projectUrls.iterationSvg(slug, n))
+    if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, null)
+    return response.text()
+  },
+}
+
+export function formatDate(iso: string | null | undefined): string {
+  if (!iso) return '–'
+  const date = new Date(iso)
+  return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
 /**

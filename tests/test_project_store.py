@@ -203,3 +203,15 @@ def test_previews_and_finalize(store: ProjectStore) -> None:
     store.set_preview("rose-curves", 2, b"\x89PNG two")
     assert store.iteration("rose-curves", 2).has_preview
     assert store.list_projects()[0].final_iteration == 2
+
+
+def test_summary_cover_fields(store: ProjectStore) -> None:
+    store.create(spec())
+    summary = store.list_projects()[0]
+    assert (summary.iterations, summary.latest_svg_iteration, summary.has_final) == (0, None, False)
+    assert summary.size.width_mm == 210
+    store.add_iteration("rose-curves", generator="g1", svg=SVG)
+    store.add_iteration("rose-curves", generator="bad", svg=None, error="boom")
+    store.finalize("rose-curves", 1)
+    summary = store.list_projects()[0]
+    assert (summary.iterations, summary.latest_svg_iteration, summary.has_final) == (2, 1, True)

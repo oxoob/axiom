@@ -9,6 +9,7 @@
     type ManualCommand,
     type PlotterSnapshot,
   } from './api'
+  import { handoff } from './handoff.svelte'
 
   interface Artwork {
     name: string
@@ -43,6 +44,37 @@
     )
   })
 
+  // Artwork handed over from another area (e.g. "Plot" on a project iteration).
+  $effect(() => {
+    const pending = handoff.artwork
+    if (pending) {
+      handoff.artwork = null
+      loadArtwork(pending.name, pending.svg)
+    }
+  })
+
+  async function loadArtwork(name: string, svg: string) {
+    if (artwork) URL.revokeObjectURL(artwork.url)
+    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))
+    artwork = { name, svg, url }
+    checked = null
+    notice = null
+    checking = true
+    try {
+      checked = await api.check(svg, name)
+    } catch (e) {
+      notice = { kind: 'error', text: `Check failed: ${e instanceof Error ? e.message : String(e)}` }
+    } finally {
+      checking = false
+    }
+  }
+
+  async function chooseFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement
+    const file = input.files?.[0]
+    if (file) await loadArtwork(file.name.replace(/\.svg$/i, ''), await file.text())
+  }
+
   async function act(label: string, action: () => Promise<unknown>) {
     busy = true
     notice = null
@@ -55,25 +87,6 @@
       notice = { kind: 'error', text: `${label}: ${e instanceof Error ? e.message : String(e)}` }
     } finally {
       busy = false
-    }
-  }
-
-  async function chooseFile(event: Event) {
-    const input = event.currentTarget as HTMLInputElement
-    const file = input.files?.[0]
-    if (!file) return
-    if (artwork) URL.revokeObjectURL(artwork.url)
-    const svg = await file.text()
-    artwork = { name: file.name.replace(/\.svg$/i, ''), svg, url: URL.createObjectURL(file) }
-    checked = null
-    notice = null
-    checking = true
-    try {
-      checked = await api.check(svg, artwork.name)
-    } catch (e) {
-      notice = { kind: 'error', text: `Check failed: ${e instanceof Error ? e.message : String(e)}` }
-    } finally {
-      checking = false
     }
   }
 
@@ -102,8 +115,8 @@
   <section class="card artwork">
     <h3>Artwork</h3>
     <label class="file">
+      <span class="muted small">{artwork ? 'Choose another SVG file' : 'Choose an SVG file'}</span>
       <input type="file" accept=".svg,image/svg+xml" onchange={chooseFile} disabled={plotting} />
-      <span>{artwork ? 'Choose another SVG…' : 'Choose an SVG file…'}</span>
     </label>
 
     {#if artwork}
@@ -142,7 +155,9 @@
       {/each}
     {/if}
 
-    <button class="primary" onclick={startPlot} disabled={!canStart}>Start plot</button>
+    <div class="buttons">
+      <button class="primary" onclick={startPlot} disabled={!canStart}>Start plot</button>
+    </div>
     {#if plotState === 'paused' && artwork}
       <p class="muted small">A paused plot is waiting: resume or cancel it before starting another.</p>
     {/if}
@@ -254,29 +269,10 @@
     align-items: start;
   }
 
-  .card {
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 1rem;
-    background: var(--card);
-  }
-
-  h3 {
-    margin: 0 0 0.75rem;
-    font-size: 1rem;
+  .file {
     display: flex;
-    align-items: center;
-    gap: 0.5rem;
-  }
-
-  .file input {
-    display: block;
-    margin-bottom: 0.25rem;
-  }
-
-  .file span {
-    font-size: 0.85rem;
-    color: var(--muted);
+    flex-direction: column;
+    gap: 0.25rem;
   }
 
   figure {
@@ -318,79 +314,17 @@
     transition: width 0.4s ease;
   }
 
-  .badge {
-    font-size: 0.75rem;
-    font-weight: 500;
-    padding: 0.1rem 0.5rem;
-    border-radius: 999px;
-    background: var(--line);
-    color: var(--fg);
-  }
-
-  .badge.plotting,
-  .badge.pausing {
-    background: var(--accent);
-    color: var(--bg);
-  }
-
-  .badge.paused {
-    background: var(--warn);
-    color: var(--bg);
-  }
-
-  .badge.error {
-    background: var(--down);
-    color: var(--bg);
-  }
-
-  .badge.offline {
-    background: transparent;
-    border: 1px solid var(--line);
-    color: var(--muted);
-  }
-
-  .buttons {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    margin: 0.5rem 0;
-  }
-
-  button {
-    font: inherit;
-    padding: 0.4rem 0.85rem;
-    border-radius: 6px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--fg);
-    cursor: pointer;
-  }
-
-  button:hover:not(:disabled) {
-    border-color: var(--accent);
-  }
-
-  button:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--bg);
-    margin-top: 0.5rem;
-  }
-
   fieldset {
     border: 0;
     padding: 0;
     margin: 0;
+    min-width: 0;
   }
 
   .jog {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.75rem;
     margin-top: 0.75rem;
   }
@@ -423,32 +357,7 @@
     grid-area: 3 / 2;
   }
 
-  .msg {
-    font-size: 0.9rem;
-    margin: 0.4rem 0;
-    padding: 0.4rem 0.6rem;
-    border-radius: 4px;
-    border-left: 3px solid var(--line);
-  }
-
-  .msg.error {
-    border-left-color: var(--down);
-    color: var(--down);
-  }
-
-  .msg.warning {
-    border-left-color: var(--warn);
-  }
-
-  .msg.ok {
-    border-left-color: var(--ok);
-  }
-
   .notice {
     grid-column: 1 / -1;
-  }
-
-  .small {
-    font-size: 0.85rem;
   }
 </style>

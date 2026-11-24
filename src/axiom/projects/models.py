@@ -89,8 +89,11 @@ class ProjectSummary(_Model):
     title: str
     created: datetime
     updated: datetime
+    size: PageSize
     iterations: int
+    latest_svg_iteration: int | None  # newest iteration with an SVG (for a cover image)
     final_iteration: int | None
+    has_final: bool
     has_thumbnail: bool
 
 
