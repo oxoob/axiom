@@ -1,0 +1,40 @@
+# --- Python ---
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# --- Node / frontend ---
+node_modules/
+frontend/dist/
+frontend/.svelte-kit/
+.vite/
+
+# --- Local / machine-specific ---
+deploy.env
+.env
+.env.*
+!.env.example
+*.log
+logs/
+
+# Local development data (on the Mini, data lives outside the checkout)
+data/
+projects/
+
+# Vendor manual: available online at https://axidraw.com/guide
+AxiDraw_Guide_*.pdf
+
+# --- Tooling ---
+.DS_Store
+.claude/settings.local.json
+graphify-out/
+.idea/
+.vscode/

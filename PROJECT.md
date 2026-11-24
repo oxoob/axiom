@@ -1,0 +1,188 @@
+# 904 Art Project
+This document outlines the goals for the AxiDraw 904 Art Project ("904" is simply the project name).
+It is under development and during the development process, the (im)possibilities of chosen path will determine the course of the project. It is an art project after all.
+
+# Documentation
+- official docs, online: https://wiki.evilmadscientist.com/AxiDraw (the central documentation site; https://axidraw.com/docs redirects here)
+- user manual, local file: AxiDraw_Guide_v571.pdf (v5.7.1, July 2023 — still the current version; online: https://axidraw.com/guide)
+- python library, online: https://axidraw.com/doc/py_api/#introduction
+
+# What is axidraw
+The axidraw is a pen-plotter device, that can be addressed through an API, or through a plugin in inkscape.
+It is used to create digital art expressed with analogue techniques (pen on paper).
+
+# Goals
+- this project implements the drawing of (geometrical) shapes using pens and paint on paper or canvas.
+- it uses the available axidraw python library (pyaxidraw) to implement this project.
+- for working with paint or watercolor, it will have a method to regularly return to a specific area or areas, to get fresh paint, water, etc.
+- it provides an interactive LLM powered iterative process to define the art.
+- the LLM will be run locally, or on the local network, optionally using cloud based LLM APIs.
+- by using this software stack, the process of describing the artwork through the LLM is scaffolded on an already existing framework, eliminating the need for the user to rebuild iteration, storing and retrieving versions and interaction with the hardware over and over again.
+
+# Phasing (MVP order)
+1. **Plot** – plot an existing SVG from the server, with the Plot Dashboard and manual machine controls. Phase 1 starts with the environment and deployment tooling (see Environments and deployment): a minimal server that can be set up, deployed, started, stopped and reached from the MacBook Pro before any plot features are built.
+2. **LLM design loop** – the Design Area with numbered iterations, code generation and project storage.
+3. **Preview** – the simulated artistic representation (and thumbnail).
+4. **Paint** – paint/water reloading via special areas.
+
+# Environments and deployment
+Two machines on the shared LAN:
+- **Development: MacBook Pro.** Code is written and tested here, without the plotter (plot-context preview and the simulated motion backend).
+- **Runtime: Mac Mini.** The AxiDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
+
+Source and access:
+- the code lives in git, in a private GitHub repository. `main` is the deployable branch.
+- the Mini pulls from GitHub with a read-only deploy key.
+- the MacBook reaches the Mini over SSH (Remote Login enabled on the Mini) with key-based authentication.
+- the GUI is used from the MacBook through an SSH tunnel; the server itself stays bound to localhost on the Mini (see Network and security).
+
+Scripting:
+- shell scripts in `scripts/`, with a `Makefile` as the entry point. All targets run from the MacBook and act on the Mini over SSH.
+- machine-specific values (Mini host name, SSH user, app directory, port) live in a git-ignored `deploy.env`; a committed `deploy.env.example` documents them.
+- targets:
+  * `make setup-mini` – one-time, idempotent setup of the Mini:
+    - checks SSH access and installs or verifies git, uv and Node.js (LTS);
+    - clones the repository to the app directory using the deploy key;
+    - installs Python 3.12 via uv and runs `uv sync`;
+    - creates data, config and log directories **outside** the code checkout, so deploys never touch projects or configuration;
+    - installs the launchd LaunchAgent;
+    - configures power settings so the Mini does not sleep (see below).
+  * `make deploy [REF=<tag/commit>]` – on the Mini: `git fetch`, check out latest `main` (or `REF`, for a specific version or a rollback), `uv sync --frozen`, `npm ci && npm run build`, restart the service, then a health check (`GET /health`). Refuses to restart while a plot is running, unless forced.
+  * `make start`, `make stop`, `make restart`, `make status` – control the LaunchAgent via `launchctl`.
+  * `make logs` – tail the server logs on the Mini.
+  * `make tunnel` – open the SSH tunnel and the GUI at `http://localhost:<port>` on the MacBook.
+  * `make ssh-run CMD=...` – run a one-off command or script on the Mini (e.g. hardware spikes).
+
+Running on the Mini:
+- the server runs as a **launchd LaunchAgent** (`~/Library/LaunchAgents/`): starts at login, restarts on crash, logs to `~/Library/Logs/<app>/`.
+- a LaunchAgent runs while the user is logged in, so the Mini uses automatic login to come back after a reboot or power loss.
+- the Mini must not sleep during a plot: system sleep is disabled via power settings, and the server additionally holds a sleep assertion (`caffeinate`) while plotting.
+- the USB serial connection to the AxiDraw is opened by the server only; deploys and restarts check that no plot is running first.
+
+Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that pyaxidraw installs and connects to the plotter there.
+
+# Plotter constraints
+These apply to every generated design and must be part of the LLM system prompt.
+- Plotters draw lines, not fills. Filled areas must be expressed as hatching or other stroke patterns.
+- Text must be converted to paths or use single-stroke (Hershey) fonts.
+- Stroke width is ignored by the plotter: the tool draws the centerline. Stroke width is only used for the preview (tool width).
+- The SVG must use physical units: `width`/`height` in mm (or in) with a matching `viewBox`.
+- The design must fit within the travel of the configured AxiDraw model; the server validates this and rejects designs that don't fit.
+- Layers are plotted in document order: layer 1 is the first (bottom) layer. AxiDraw layer-name conventions (e.g. a pause for a pen change) are used where appropriate.
+
+# Design generation
+- The LLM does not write SVG directly. It writes a **Python generator script** that produces the SVG.
+- The script is executed by the server in a sandbox: separate subprocess, time limit, restricted imports (e.g. math, a small geometry helper library provided by this project).
+- The script is stored with each iteration; it *is* the formula/generative description, satisfying the "formulas in metadata" requirement, and can be re-run, compared and modified.
+- Generated SVG is validated against the plotter constraints before it is shown or plotted.
+
+# Platform details
+- it will run a local server, that serves four areas:
+  * Projects Area
+    - A way to initialize a new project.
+    - A listing of saved projects.
+    - Loading a saved project will load into the design area.
+  * Design Area
+    - a modern gui that's an entry point for the user to create new artwork.
+    - it offers a way to save the design, this should include the conversation (prompts), all configuration settings, the final SVG and the representation, the representation can be used as a thumbnail.
+    - the output can be multi layered, for instance a layer for each color, the layers should be numbered, where layer one is the first (or bottom) layer.
+    - it is capable of rendering the SVG, representing the various drawing tools and perform basic panning and zooming to verify details.
+    - load a previous design and continue working on it.
+    - the entry point uses an LLM to work out the assignment in a continuous iterative process (loop) that waits for input from the user, processes the input and returns a result.
+    - each iteration will be numbered, such that they can be referred to if needed.
+    - each iteration stores its generator script, so formulas and generative methods are always preserved.
+    - the result is expressed in both a schematic (SVG) that would be sent to the plotter and an artistic representation.
+    - the artistic representation is a **simulated render** of the plot SVG: strokes at the real tool width and colour, on a texture matching the chosen surface. It is deterministic and shows what the plotter will actually produce. It is also used as the PNG thumbnail.
+    - when the result is satisfactory as determined by the user, it is finalized into an SVG file.
+  * Plot Dashboard
+    - the server will go into the plotting phase.
+    - the plotting phase is handled by the server, in a background worker (never inside a request handler). Only one plot runs at a time.
+    - the plotting phase can be monitored through a dashboard available through the GUI, with live progress pushed over WebSocket or SSE.
+    - before plotting, a hardware-free preview run (pyaxidraw preview mode) reports estimated time and pen-down distance.
+    - controls: pause, resume (using the API's resume-plot support), stop, and "continue" after a pen/tool change between layers.
+    - manual machine controls: pen up/down, motors off, return home, and jogging to **teach the positions of special areas** (paint wells, water, rag).
+    - plotting uses the API's interactive mode where needed (paint reloading); path reordering is disabled when reload points are inserted.
+  * Configuration
+    - modify and save the configuration.
+
+These details can be expanded and finetuned over time.
+
+# Paint reloading (phase 4)
+The AxiDraw software has no native paint-dipping support, so this project implements it:
+- each special area has a position (taught via jogging), a type (paint/water/rag/...) and an optional pen-down depth for dipping.
+- the tool's "capacity" is expressed as drawing distance (mm of pen-down travel per dip).
+- the server splits paths by distance drawn and inserts trips to the relevant special area.
+- motion is driven through interactive mode (`moveto`/`lineto`/`penup`/`pendown`), with pen settings updated for dipping vs. painting.
+- interactive mode needs a connected plotter (no preview), so reload planning is tested without hardware through the project's simulated motion backend; plot-context preview can still be used for distance/time estimates of the artwork itself.
+
+# Software stack
+- Python 3.12, pinned (e.g. `requires-python = ">=3.12,<3.13"`): pyaxidraw officially supports Python 3.8 – 3.12 only; 3.13+ is not listed as supported
+- uv for project, virtual environment and dependency management
+- pyaxidraw (AxiDraw Python API, current release 3.9.6, Dec 2023), installed from the permanent Evil Mad Scientist download link, not from PyPI:
+  `python -m pip install https://cdn.evilmadscientist.com/dl/ad/public/AxiDraw_API.zip`
+  (this also installs the AxiDraw CLI; the zip contains example scripts and an example config file)
+  - the distribution name is `axicli`; with uv: `uv add "axicli @ https://cdn.evilmadscientist.com/dl/ad/public/AxiDraw_API.zip"` (records the URL under `[tool.uv.sources]`)
+  - verified 2026-11-21 on Python 3.12.16 (macOS): installs cleanly with pip and uv, imports, and plot-context preview runs without hardware
+- FastAPI + uvicorn for the server
+- httpx for LLM API calls
+- LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers Ollama, LM Studio, llama.cpp, vLLM and most cloud providers
+- frontend: **Svelte** (with Vite), built to static files that are served by FastAPI
+- Node.js (LTS) on both machines: the MacBook for frontend development, the Mini to build the frontend during deploy
+- uv installs and manages Python 3.12 itself on both machines
+- pytest, ruff; ty for type checking (optional, not blocking CI while it matures)
+- tests run without hardware:
+  * plot context: pyaxidraw preview mode simulates the plot and reports time and pen-up/pen-down distance.
+  * interactive context: has **no** preview mode (`connect()` fails without a plotter), so the project wraps interactive motion behind its own interface with a simulated backend for tests and previews.
+
+# Network and security
+- the server binds to localhost (127.0.0.1) on the Mini. The GUI is reached from the MacBook through an SSH tunnel (`make tunnel`), so nothing is exposed on the shared LAN and the app needs no login of its own.
+- LAN access stays an explicit configuration option; enabling it would require adding authentication first.
+- SSH uses key-based authentication only. The Mini's GitHub deploy key is read-only and limited to this repository.
+- LLM-generated code only runs inside the sandbox described under Design generation.
+
+# Configuration
+- is in yaml format
+- contains settings exposed by axidraw, including the AxiDraw **model** (any model; determines travel limits)
+- contains LLM settings (base URL, API key, model name)
+- contains server settings (bind address, port)
+- lives on the Mini, outside the code checkout; deployment settings for the scripts are separate (`deploy.env` on the MacBook, see Environments and deployment)
+- contains persona settings (see Internal LLM settings)
+- contains additional, to be defined, settings
+
+# Storing projects
+- projects are stored on the Mini, in the data directory outside the code checkout (backup approach to be defined).
+- each project lives in its own folder, for example:
+  ```
+  projects/<slug>/
+    project.yaml          # metadata: title, date, size, surface, tool, special areas, ...
+    config.yaml           # relevant config data for this project
+    conversation.jsonl    # append-only log of prompts and responses
+    iterations/
+      001/
+        generator.py      # LLM-written generator script
+        out.svg           # resulting plot SVG
+        preview.png       # simulated render
+      002/ ...
+    final.svg             # finalized artwork
+    thumbnail.png         # representation of the final artwork
+  ```
+- meta data about the project is stored in yaml, this includes title, date, etc.
+- the conversation is stored in JSONL (append-only), referenced from the metadata.
+- relevant config data is also stored in yaml
+- the artwork is stored in SVG
+- a thumbnail (representation) is stored in PNG
+
+# Initialize a project
+- Set the size
+- Set the surface (paper/canvas/...)
+- Set the tool (pen/pencil/paint/...)
+- Set amount and capacity of special areas if needed
+
+# Internal LLM settings
+- this project should create and maintain a system prompt for the LLM to optimize it for creating line art, it should also have thorough knowledge of geometric methods, terms, shapes, techniques and mathematical formulas that can help with the design process.
+- the system prompt includes the plotter constraints and the generator-script contract (allowed imports, helper library, output format).
+- the persona is configurable. Defaults:
+  * the LLM refers to itself as 'The Robot', pronouns 'it/its'.
+  * the LLM refers to the user as 'The Artist', pronouns 'he/him'.
+- this LLM should avoid prose and use short, clear responses.
+- this LLM should ask for clarity if it is uncertain what The Artist means.
