@@ -24,8 +24,8 @@ def test_health(client: TestClient) -> None:
 def test_status(client: TestClient) -> None:
     body = client.get("/api/status").json()
     assert body["plotting"] is False
-    assert body["plotter_library"] == "3.9.6"
-    assert body["axidraw_model"] == 1
+    assert body["plotter_library"] == "1.7.5"
+    assert body["plotter_model"] == 9
 
 
 def test_creates_data_dirs(tmp_path: Path, client: TestClient) -> None:

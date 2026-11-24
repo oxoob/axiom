@@ -29,21 +29,23 @@ class ServerSettings(_Section):
     port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
 
 
-class AxiDrawSettings(_Section):
-    # pyaxidraw `model` option (axicli 3.9.6), determines travel limits:
-    # 1 = AxiDraw V2 or V3 (default), 2 = V3/A3 or SE/A3, 3 = V3 XLX, 4 = MiniKit,
-    # 5 = SE/A1, 6 = SE/A2.
-    model: int = Field(default=1, ge=1, le=6)
-    # pyaxidraw `penlift` option: 1 = default for the model, 2 = standard servo,
-    # 3 = narrow-band brushless servo.
+class PlotterSettings(_Section):
+    # NextDraw API `model` option (nextdraw-api 1.7.5), determines travel limits:
+    # 1 = AxiDraw V2/V3/SE A4, 2 = AxiDraw V3/A3 or SE/A3, 3 = AxiDraw V3 XLX,
+    # 4 = AxiDraw MiniKit, 5 = AxiDraw SE/A1, 6 = AxiDraw SE/A2, 7 = AxiDraw V3/B6,
+    # 8 = NextDraw 8511, 9 = NextDraw 1117, 10 = NextDraw 2234.
+    model: int = Field(default=9, ge=1, le=10)
+    # `penlift` option: 1 or 2 = default for the model, 3 = narrow-band brushless servo.
     penlift: int = Field(default=1, ge=1, le=3)
-    port: str | None = None  # USB serial port or AxiDraw name; None = first plotter found
+    # Automatic homing (NextDraw models); False = start each session at the Home corner by hand.
+    homing: bool = True
+    port: str | None = None  # USB serial port or machine nickname; None = first plotter found
 
 
 class Settings(_Section):
     home: Path = DEFAULT_HOME
     server: ServerSettings = ServerSettings()
-    axidraw: AxiDrawSettings = AxiDrawSettings()
+    plotter: PlotterSettings = PlotterSettings()
 
     @property
     def config_file(self) -> Path:

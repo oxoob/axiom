@@ -2,7 +2,7 @@ export interface ServerStatus {
   version: string
   plotting: boolean
   plotter_library: string | null
-  axidraw_model: number
+  plotter_model: number
 }
 
 export async function getStatus(): Promise<ServerStatus> {

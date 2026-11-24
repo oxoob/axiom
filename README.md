@@ -1,6 +1,6 @@
 # axiom
 
-LLM-assisted generative line art for the AxiDraw pen plotter (the 904 Art Project).
+LLM-assisted generative line art for the Bantam Tools NextDraw pen plotter (the 904 Art Project).
 See [PROJECT.md](PROJECT.md) for the plan.
 
 Development happens on the MacBook Pro; the app runs on the Mac Mini that has the plotter attached.

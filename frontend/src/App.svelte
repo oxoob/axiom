@@ -68,9 +68,9 @@
 
   {#if current === 'config' && status}
     <dl>
-      <dt>AxiDraw model</dt>
-      <dd>{status.axidraw_model}</dd>
-      <dt>Plotter library (axicli)</dt>
+      <dt>Plotter model</dt>
+      <dd>{status.plotter_model}</dd>
+      <dt>Plotter library (nextdraw-api)</dt>
       <dd>{status.plotter_library ?? 'not installed'}</dd>
     </dl>
   {/if}

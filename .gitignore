@@ -38,3 +38,6 @@ AxiDraw_Guide_*.pdf
 graphify-out/
 .idea/
 .vscode/
+
+# Spike output
+spike-out/

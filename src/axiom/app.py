@@ -31,7 +31,7 @@ def frontend_dist() -> Path:
 
 def plotter_library_version() -> str | None:
     try:
-        return version("axicli")
+        return version("nextdraw-api")
     except PackageNotFoundError:
         return None
 
@@ -54,7 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": __version__,
             "plotting": app.state.plotting,
             "plotter_library": plotter_library_version(),
-            "axidraw_model": settings.axidraw.model,
+            "plotter_model": settings.plotter.model,
         }
 
     dist = frontend_dist()

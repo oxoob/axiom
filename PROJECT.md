@@ -1,19 +1,21 @@
 # 904 Art Project
-This document outlines the goals for the AxiDraw 904 Art Project ("904" is simply the project name).
+This document outlines the goals for the 904 Art Project ("904" is simply the project name; the repository is called axiom). The plotter is a **Bantam Tools NextDraw™ 1117** (11×17 in / A3), the successor of the Evil Mad Scientist AxiDraw.
 It is under development and during the development process, the (im)possibilities of chosen path will determine the course of the project. It is an art project after all.
 
 # Documentation
-- official docs, online: https://wiki.evilmadscientist.com/AxiDraw (the central documentation site; https://axidraw.com/docs redirects here)
-- user manual, local file: AxiDraw_Guide_v571.pdf (v5.7.1, July 2023 — still the current version; online: https://axidraw.com/guide)
-- python library, online: https://axidraw.com/doc/py_api/#introduction
+- NextDraw documentation home: https://bantam.tools/nddocs
+- NextDraw user guide: https://bantam.tools/ndguide
+- NextDraw Python API: https://bantam.tools/nd_py (machine-readable version: https://bantam.tools/nd_py_llm/), CLI: https://bantam.tools/nd_cli
+- migrating from the AxiDraw API: https://bantam.tools/nd_migrate
+- legacy AxiDraw docs (background only): https://wiki.evilmadscientist.com/AxiDraw; local file AxiDraw_Guide_v571.pdf
 
-# What is axidraw
-The axidraw is a pen-plotter device, that can be addressed through an API, or through a plugin in inkscape.
+# What is the NextDraw
+The NextDraw is a pen-plotter device (the successor of the AxiDraw), that can be addressed through a Python API or CLI, or through a plugin in Inkscape. Unlike the AxiDraw, NextDraw models support automatic homing.
 It is used to create digital art expressed with analogue techniques (pen on paper).
 
 # Goals
 - this project implements the drawing of (geometrical) shapes using pens and paint on paper or canvas.
-- it uses the available axidraw python library (pyaxidraw) to implement this project.
+- it uses the NextDraw Python library (`nextdraw`, package `nextdraw-api`) to implement this project.
 - for working with paint or watercolor, it will have a method to regularly return to a specific area or areas, to get fresh paint, water, etc.
 - it provides an interactive LLM powered iterative process to define the art.
 - the LLM will be run locally, or on the local network, optionally using cloud based LLM APIs.
@@ -28,7 +30,7 @@ It is used to create digital art expressed with analogue techniques (pen on pape
 # Environments and deployment
 Two machines on the shared LAN:
 - **Development: MacBook Pro.** Code is written and tested here, without the plotter (plot-context preview and the simulated motion backend).
-- **Runtime: Mac Mini.** The AxiDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
+- **Runtime: Mac Mini.** The NextDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
 
 Source and access:
 - the code lives in git, in a private GitHub repository. `main` is the deployable branch.
@@ -43,7 +45,7 @@ Scripting:
   * `make setup-mini` – one-time, idempotent setup of the Mini:
     - checks SSH access and installs or verifies git, uv and Node.js (LTS);
     - clones the repository to the app directory using the deploy key;
-    - installs Python 3.12 via uv and runs `uv sync`;
+    - installs Python (version from `.python-version`) via uv and runs `uv sync`;
     - creates data, config and log directories **outside** the code checkout, so deploys never touch projects or configuration;
     - installs the launchd LaunchAgent;
     - configures power settings so the Mini does not sleep (see below).
@@ -57,7 +59,7 @@ Running on the Mini:
 - the server runs as a **launchd LaunchAgent** (`~/Library/LaunchAgents/`): starts at login, restarts on crash, logs to `~/Library/Logs/<app>/`.
 - a LaunchAgent runs while the user is logged in, so the Mini uses automatic login to come back after a reboot or power loss.
 - the Mini must not sleep during a plot: system sleep is disabled via power settings, and the server additionally holds a sleep assertion (`caffeinate`) while plotting.
-- the USB serial connection to the AxiDraw is opened by the server only; deploys and restarts check that no plot is running first.
+- the USB serial connection to the NextDraw is opened by the server only; deploys and restarts check that no plot is running first.
 
 Defaults (set in `deploy.env` / `config.example.yaml`):
 - code checkout on the Mini: `~/axiom`; data directory (`AXIOM_HOME`): `~/axiom-data`; logs: `~/Library/Logs/axiom/server.log`.
@@ -65,7 +67,7 @@ Defaults (set in `deploy.env` / `config.example.yaml`):
 - local development on the MacBook keeps its data in `./data` (git-ignored).
 - all scripts work with macOS's built-in bash 3.2; `DRY_RUN=1` prints what would run on the Mini.
 
-Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that pyaxidraw installs and connects to the plotter there. The scripts were tested against a simulated Mini on the MacBook (local SSH stand-in and launchd stand-in), not yet against the real Mini.
+Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that the NextDraw library installs and connects to the plotter there. The scripts were tested against a simulated Mini on the MacBook (local SSH stand-in and launchd stand-in), not yet against the real Mini.
 
 # Plotter constraints
 These apply to every generated design and must be part of the LLM system prompt.
@@ -73,8 +75,8 @@ These apply to every generated design and must be part of the LLM system prompt.
 - Text must be converted to paths or use single-stroke (Hershey) fonts.
 - Stroke width is ignored by the plotter: the tool draws the centerline. Stroke width is only used for the preview (tool width).
 - The SVG must use physical units: `width`/`height` in mm (or in) with a matching `viewBox`.
-- The design must fit within the travel of the configured AxiDraw model; the server validates this and rejects designs that don't fit.
-- Layers are plotted in document order: layer 1 is the first (bottom) layer. AxiDraw layer-name conventions (e.g. a pause for a pen change) are used where appropriate.
+- The design must fit within the travel of the configured plotter model (NextDraw 1117 = model 9); the server validates this and rejects designs that don't fit.
+- Layers are plotted in document order: layer 1 is the first (bottom) layer. NextDraw Layer Control layer-name conventions (e.g. a pause for a pen change) are used where appropriate.
 
 # Design generation
 - The LLM does not write SVG directly. It writes a **Python generator script** that produces the SVG.
@@ -104,7 +106,7 @@ These apply to every generated design and must be part of the LLM system prompt.
     - the server will go into the plotting phase.
     - the plotting phase is handled by the server, in a background worker (never inside a request handler). Only one plot runs at a time.
     - the plotting phase can be monitored through a dashboard available through the GUI, with live progress pushed over WebSocket or SSE.
-    - before plotting, a hardware-free preview run (pyaxidraw preview mode) reports estimated time and pen-down distance.
+    - before plotting, a hardware-free preview run (NextDraw plot preview) reports estimated time and pen-down distance.
     - controls: pause, resume (using the API's resume-plot support), stop, and "continue" after a pen/tool change between layers.
     - manual machine controls: pen up/down, motors off, return home, and jogging to **teach the positions of special areas** (paint wells, water, rag).
     - plotting uses the API's interactive mode where needed (paint reloading); path reordering is disabled when reload points are inserted.
@@ -113,8 +115,18 @@ These apply to every generated design and must be part of the LLM system prompt.
 
 These details can be expanded and finetuned over time.
 
+# Pause and progress (spike, `scripts/spikes/plot_control.py`)
+Findings so far, from offline plot preview with nextdraw-api 1.7.5 (hardware run on the Mini still to do):
+- **Pause from software works** in two ways, both ending the plot gracefully with error code 103 and returning an SVG with resume data:
+  * worker **thread** in the server process: call `nd.transmit_pause_request()` from another thread (thread-safe event; no signals needed).
+  * worker **subprocess**: `keyboard_pause = True` in the child's main thread, then send it SIGINT.
+- **Resume works**: `plot_setup(paused_svg)` + `mode = "res_plot"` finishes the remaining part. `res_read` reports the resume position in mm of pen-down travel.
+- **Live progress** can be read from another thread via `nd.plot_status.stats` (pen-up + pen-down travel). This is library-internal, not public API, so it is wrapped in one place and pinned to the tested library version. A preview run gives the total for a percentage.
+- During a resume the progress counter starts at 0 and jumps to the pause point once the already-plotted part is skipped; the dashboard shows progress as the maximum of the counter and the resume position.
+- Hardware questions for the Mini: real stop latency after a pause request, behaviour of the physical pause button (code 102), and homing before a resume.
+
 # Paint reloading (phase 4)
-The AxiDraw software has no native paint-dipping support, so this project implements it:
+The NextDraw software has no native paint-dipping support, so this project implements it:
 - each special area has a position (taught via jogging), a type (paint/water/rag/...) and an optional pen-down depth for dipping.
 - the tool's "capacity" is expressed as drawing distance (mm of pen-down travel per dip).
 - the server splits paths by distance drawn and inserts trips to the relevant special area.
@@ -122,13 +134,14 @@ The AxiDraw software has no native paint-dipping support, so this project implem
 - interactive mode needs a connected plotter (no preview), so reload planning is tested without hardware through the project's simulated motion backend; plot-context preview can still be used for distance/time estimates of the artwork itself.
 
 # Software stack
-- Python 3.12, pinned (e.g. `requires-python = ">=3.12,<3.13"`): pyaxidraw officially supports Python 3.8 – 3.12 only; 3.13+ is not listed as supported
+- Python 3.12 (`.python-version`); `requires-python = ">=3.12,<3.15"`: the NextDraw library supports Python 3.10 – 3.14
 - uv for project, virtual environment and dependency management
-- pyaxidraw (AxiDraw Python API, current release 3.9.6, Dec 2023), installed from the permanent Evil Mad Scientist download link, not from PyPI:
-  `python -m pip install https://cdn.evilmadscientist.com/dl/ad/public/AxiDraw_API.zip`
-  (this also installs the AxiDraw CLI; the zip contains example scripts and an example config file)
-  - the distribution name is `axicli`; with uv: `uv add "axicli @ https://cdn.evilmadscientist.com/dl/ad/public/AxiDraw_API.zip"` (records the URL under `[tool.uv.sources]`)
-  - verified 2026-11-21 on Python 3.12.16 (macOS): installs cleanly with pip and uv, imports, and plot-context preview runs without hardware
+- NextDraw Python library (current release 1.7.5, Oct 2026; supports models 1–10, the 1117 is model 9), installed from Bantam Tools' permanent download link, not from PyPI:
+  `python -m pip install https://software-download.bantamtools.com/nd/api/nextdraw_api.zip`
+  (this also installs the NextDraw CLI; the zip contains example scripts and an example config file)
+  - the distribution name is `nextdraw-api` (import `from nextdraw import NextDraw`); with uv: `uv add "nextdraw-api @ https://software-download.bantamtools.com/nd/api/nextdraw_api.zip"`
+  - verified 2026-11-24 on Python 3.12.16 (macOS): installs with uv, imports, and plot preview runs without hardware
+  - pyaxidraw (AxiDraw API 3.9.6) was evaluated first but only supports AxiDraw models 1–6, so it was replaced
 - FastAPI + uvicorn for the server
 - httpx for LLM API calls
 - LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers Ollama, LM Studio, llama.cpp, vLLM and most cloud providers
@@ -137,7 +150,7 @@ The AxiDraw software has no native paint-dipping support, so this project implem
 - uv installs and manages Python 3.12 itself on both machines
 - pytest, ruff; ty for type checking (optional, not blocking CI while it matures)
 - tests run without hardware:
-  * plot context: pyaxidraw preview mode simulates the plot and reports time and pen-up/pen-down distance.
+  * plot context: NextDraw plot preview simulates the plot and reports time and pen-up/pen-down distance.
   * interactive context: has **no** preview mode (`connect()` fails without a plotter), so the project wraps interactive motion behind its own interface with a simulated backend for tests and previews.
 
 # Network and security
@@ -148,7 +161,7 @@ The AxiDraw software has no native paint-dipping support, so this project implem
 
 # Configuration
 - is in yaml format
-- contains settings exposed by axidraw, including the AxiDraw **model** (any model; determines travel limits)
+- contains plotter settings exposed by the NextDraw API, including the **model** (default 9 = NextDraw 1117; determines travel limits), pen lift type and automatic homing
 - contains LLM settings (base URL, API key, model name)
 - contains server settings (bind address, port)
 - lives on the Mini, outside the code checkout; deployment settings for the scripts are separate (`deploy.env` on the MacBook, see Environments and deployment)
