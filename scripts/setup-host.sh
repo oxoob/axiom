@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# One-time, idempotent setup of the Mac Mini. Run from the MacBook: make setup-mini
+# One-time, idempotent setup of the Plotter Host. Run from the dev machine: make setup-host
 source "$(dirname "$0")/lib.sh"
 
 info "Checking SSH access to $TARGET"
 require_ssh
 
-info "Checking the Mini's system and tools (git, uv, node)"
+info "Checking the Plotter Host's system and tools (git, uv, node)"
 remote <<'EOF'
 say "macOS $(sw_vers -productVersion), $(uname -m)"
 if ! command -v brew >/dev/null; then
-  echo "error: Homebrew is not installed on the Mini; install it from https://brew.sh, then rerun." >&2
+  echo "error: Homebrew is not installed on the Plotter Host; install it from https://brew.sh, then rerun." >&2
   exit 1
 fi
 for tool in git uv node; do
@@ -53,7 +53,7 @@ fi
 EOF
 }
 
-info "Preparing the Mini's GitHub deploy key"
+info "Preparing the Plotter Host's GitHub deploy key"
 repo_path="${REPO_URL#git@github.com:}"
 repo_path="${repo_path%.git}"
 while true; do
@@ -95,17 +95,17 @@ pmset_cmd='sudo pmset -a sleep 0 disksleep 0 autorestart 1 && pmset -g | grep -E
 if dry_run; then
   echo "--- DRY_RUN: would ask, then run on $TARGET (with a terminal for sudo): $pmset_cmd"
 else
-  read -r -p "Disable system sleep and enable restart after power failure on the Mini (sudo)? [y/N] " answer
+  read -r -p "Disable system sleep and enable restart after power failure on the Plotter Host (sudo)? [y/N] " answer
   if [[ "$answer" == [yY]* ]]; then
     ssh -t "${SSH_OPTS[@]}" "$TARGET" "$pmset_cmd"
   else
-    echo "Skipped; the Mini may sleep during long plots."
+    echo "Skipped; the Plotter Host may sleep during long plots."
   fi
 fi
 
 cat <<EOF
 
-Setup complete. Remaining manual step on the Mini, so the server comes back after a reboot:
+Setup complete. Remaining manual step on the Plotter Host, so the server comes back after a reboot:
   System Settings > Users & Groups > Automatically log in as: <your user>
 Open the GUI with: make tunnel
 EOF

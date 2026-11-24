@@ -3,7 +3,7 @@
 LLM-assisted generative line art for the Bantam Tools NextDraw pen plotter (the 904 Art Project).
 See [PROJECT.md](PROJECT.md) for the plan.
 
-Development happens on the MacBook Pro; the app runs on the Mac Mini that has the plotter attached.
+Development happens on the Development Machine; the app runs on the Plotter Host, which has the plotter attached.
 
 ## Local development
 
@@ -17,13 +17,13 @@ make check       # ruff, ty (non-blocking), svelte-check, pytest
 make build-web   # build the frontend into frontend/dist (served by the API server)
 ```
 
-## Mac Mini
+## Plotter Host
 
-One-time: copy `deploy.env.example` to `deploy.env` and fill in the Mini's host name.
-The Mini needs Remote Login enabled, your SSH key (`ssh-copy-id <mini>`) and Homebrew.
+One-time: copy `deploy.env.example` to `deploy.env` and fill in the Plotter Host's address.
+The Plotter Host needs Remote Login enabled, your SSH key (`ssh-copy-id <plotter-host>`) and Homebrew.
 
 ```bash
-make setup-mini            # tools, deploy key, clone, data dirs, LaunchAgent, power settings
+make setup-host            # tools, deploy key, clone, data dirs, LaunchAgent, power settings
 make deploy                # install latest origin/main; REF=<tag|commit> for a specific version
 make start | stop | restart | status
 make logs                  # follow the server log
@@ -32,4 +32,4 @@ make ssh-run CMD='...'     # run a command in the deployed checkout
 ```
 
 `deploy`, `stop` and `restart` refuse while a plot is running; add `FORCE=1` to override.
-Add `DRY_RUN=1` to any Mini target to print what would run on the Mini instead.
+Add `DRY_RUN=1` to any Plotter Host target to print what would run on the Plotter Host instead.

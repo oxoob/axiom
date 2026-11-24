@@ -24,7 +24,7 @@ class _Section(BaseModel):
 
 
 class ServerSettings(_Section):
-    # Localhost only: the GUI is reached from the MacBook through an SSH tunnel.
+    # Localhost only: the GUI is reached from the dev machine through an SSH tunnel.
     host: str = "127.0.0.1"
     port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
 

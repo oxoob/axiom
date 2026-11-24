@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control the server's LaunchAgent on the Mac Mini: service.sh start|stop|restart|status [FORCE=1]
+# Control the server's LaunchAgent on the Plotter Host: service.sh start|stop|restart|status [FORCE=1]
 source "$(dirname "$0")/lib.sh"
 
 ACTION="${1:-}"

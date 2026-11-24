@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Open an SSH tunnel to the server on the Mac Mini and the GUI in the browser: make tunnel
+# Open an SSH tunnel to the server on the Plotter Host and the GUI in the browser: make tunnel
 # LOCAL_PORT=<port> picks another local port; NO_OPEN=1 skips opening the browser.
 source "$(dirname "$0")/lib.sh"
 

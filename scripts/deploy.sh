@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy to the Mac Mini: make deploy [REF=<tag|commit|branch>] [FORCE=1]
+# Deploy to the Plotter Host: make deploy [REF=<tag|commit|branch>] [FORCE=1]
 # Installs the latest origin/$BRANCH by default; REF deploys a specific version or rolls back.
 source "$(dirname "$0")/lib.sh"
 

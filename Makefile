@@ -1,15 +1,15 @@
-# axiom — development on the MacBook, runtime on the Mac Mini.
-# Mini targets read deploy.env (copy deploy.env.example). Add DRY_RUN=1 to print instead of run.
+# axiom — development on the Development Machine, runtime on the Plotter Host.
+# Plotter Host targets read deploy.env (copy deploy.env.example). Add DRY_RUN=1 to print instead of run.
 
 # Local development keeps its data in ./data (git-ignored).
 export AXIOM_HOME ?= $(CURDIR)/data
 
 .PHONY: help install dev-api dev-web build-web test lint format check \
-        setup-mini deploy start stop restart status logs tunnel ssh-run
+        setup-host deploy start stop restart status logs tunnel ssh-run
 
 help:
 	@echo "Local:  install dev-api dev-web build-web test lint format check"
-	@echo "Mini:   setup-mini deploy [REF=..] start stop restart status logs tunnel ssh-run CMD=.."
+	@echo "Host:   setup-host deploy [REF=..] start stop restart status logs tunnel ssh-run CMD=.."
 	@echo "        (FORCE=1 overrides the running-plot check; DRY_RUN=1 prints remote scripts)"
 
 # --- Local development -------------------------------------------------------------
@@ -43,10 +43,10 @@ format:
 
 check: lint test
 
-# --- Mac Mini -----------------------------------------------------------------------
+# --- Plotter Host -----------------------------------------------------------------------
 
-setup-mini:
-	scripts/setup-mini.sh
+setup-host:
+	scripts/setup-host.sh
 
 deploy:
 	REF="$(REF)" FORCE="$(FORCE)" scripts/deploy.sh

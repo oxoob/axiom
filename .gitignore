@@ -25,7 +25,7 @@ deploy.env
 *.log
 logs/
 
-# Local development data (on the Mini, data lives outside the checkout)
+# Local development data (on the Plotter Host, data lives outside the checkout)
 /data/
 /projects/
 

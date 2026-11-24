@@ -13,7 +13,7 @@ internal (nextdrawcore), not public API; the spike checks that it works with 1.7
 Seen in preview: during res_plot the counter starts at 0, then jumps to the pause point
 once the already-plotted part has been skipped, then continues to the full total.
 
-On the Mac Mini, with the plotter attached and paper loaded (or --no-ink):
+On the Plotter Host, with the plotter attached and paper loaded (or --no-ink):
     make ssh-run CMD='uv run python scripts/spikes/plot_control.py --no-ink'
     make ssh-run CMD='uv run python scripts/spikes/plot_control.py --method signal --no-ink'
 Offline, without hardware (plot preview simulation; a pause can only be requested if the

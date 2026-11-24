@@ -22,52 +22,52 @@ It is used to create digital art expressed with analogue techniques (pen on pape
 - by using this software stack, the process of describing the artwork through the LLM is scaffolded on an already existing framework, eliminating the need for the user to rebuild iteration, storing and retrieving versions and interaction with the hardware over and over again.
 
 # Phasing (MVP order)
-1. **Plot** – plot an existing SVG from the server, with the Plot Dashboard and manual machine controls. Phase 1 starts with the environment and deployment tooling (see Environments and deployment): a minimal server that can be set up, deployed, started, stopped and reached from the MacBook Pro before any plot features are built.
+1. **Plot** – plot an existing SVG from the server, with the Plot Dashboard and manual machine controls. Phase 1 starts with the environment and deployment tooling (see Environments and deployment): a minimal server that can be set up, deployed, started, stopped and reached from the Development Machine before any plot features are built.
 2. **LLM design loop** – the Design Area with numbered iterations, code generation and project storage.
 3. **Preview** – the simulated artistic representation (and thumbnail).
 4. **Paint** – paint/water reloading via special areas.
 
 # Environments and deployment
 Two machines on the shared LAN:
-- **Development: MacBook Pro.** Code is written and tested here, without the plotter (plot-context preview and the simulated motion backend).
-- **Runtime: Mac Mini.** The NextDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
+- **Development Machine.** Code is written and tested here, without the plotter (plot-context preview and the simulated motion backend).
+- **Plotter Host.** The NextDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
 
 Source and access:
 - the code lives in git, in a private GitHub repository. `main` is the deployable branch.
-- the Mini pulls from GitHub with a read-only deploy key.
-- the MacBook reaches the Mini over SSH (Remote Login enabled on the Mini) with key-based authentication.
-- the GUI is used from the MacBook through an SSH tunnel; the server itself stays bound to localhost on the Mini (see Network and security).
+- the Plotter Host pulls from GitHub with a read-only deploy key.
+- the dev machine reaches the Plotter Host over SSH (Remote Login enabled on the Plotter Host) with key-based authentication.
+- the GUI is used from the dev machine through an SSH tunnel; the server itself stays bound to localhost on the Plotter Host (see Network and security).
 
 Scripting:
-- shell scripts in `scripts/`, with a `Makefile` as the entry point. All targets run from the MacBook and act on the Mini over SSH.
-- machine-specific values (Mini host name, SSH user, app directory, port) live in a git-ignored `deploy.env`; a committed `deploy.env.example` documents them.
+- shell scripts in `scripts/`, with a `Makefile` as the entry point. All targets run from the dev machine and act on the Plotter Host over SSH.
+- machine-specific values (Plotter Host name, SSH user, app directory, port) live in a git-ignored `deploy.env`; a committed `deploy.env.example` documents them.
 - targets:
-  * `make setup-mini` – one-time, idempotent setup of the Mini:
+  * `make setup-host` – one-time, idempotent setup of the Plotter Host:
     - checks SSH access and installs or verifies git, uv and Node.js (LTS);
     - clones the repository to the app directory using the deploy key;
     - installs Python (version from `.python-version`) via uv and runs `uv sync`;
     - creates data, config and log directories **outside** the code checkout, so deploys never touch projects or configuration;
     - installs the launchd LaunchAgent;
-    - configures power settings so the Mini does not sleep (see below).
-  * `make deploy [REF=<tag/commit>]` – on the Mini: `git fetch`, check out latest `main` (or `REF`, for a specific version or a rollback), `uv sync --frozen`, `npm ci && npm run build`, restart the service, then a health check (`GET /health`). Refuses to restart while a plot is running, unless forced.
+    - configures power settings so the Plotter Host does not sleep (see below).
+  * `make deploy [REF=<tag/commit>]` – on the Plotter Host: `git fetch`, check out latest `main` (or `REF`, for a specific version or a rollback), `uv sync --frozen`, `npm ci && npm run build`, restart the service, then a health check (`GET /health`). Refuses to restart while a plot is running, unless forced.
   * `make start`, `make stop`, `make restart`, `make status` – control the LaunchAgent via `launchctl`.
-  * `make logs` – tail the server logs on the Mini.
-  * `make tunnel` – open the SSH tunnel and the GUI at `http://localhost:<port>` on the MacBook.
-  * `make ssh-run CMD=...` – run a one-off command or script on the Mini (e.g. hardware spikes).
+  * `make logs` – tail the server logs on the Plotter Host.
+  * `make tunnel` – open the SSH tunnel and the GUI at `http://localhost:<port>` on the dev machine.
+  * `make ssh-run CMD=...` – run a one-off command or script on the Plotter Host (e.g. hardware spikes).
 
-Running on the Mini:
+Running on the Plotter Host:
 - the server runs as a **launchd LaunchAgent** (`~/Library/LaunchAgents/`): starts at login, restarts on crash, logs to `~/Library/Logs/<app>/`.
-- a LaunchAgent runs while the user is logged in, so the Mini uses automatic login to come back after a reboot or power loss.
-- the Mini must not sleep during a plot: system sleep is disabled via power settings, and the server additionally holds a sleep assertion (`caffeinate`) while plotting.
+- a LaunchAgent runs while the user is logged in, so the Plotter Host uses automatic login to come back after a reboot or power loss.
+- the Plotter Host must not sleep during a plot: system sleep is disabled via power settings, and the server additionally holds a sleep assertion (`caffeinate`) while plotting.
 - the USB serial connection to the NextDraw is opened by the server only; deploys and restarts check that no plot is running first.
 
 Defaults (set in `deploy.env` / `config.example.yaml`):
-- code checkout on the Mini: `~/axiom`; data directory (`AXIOM_HOME`): `~/axiom-data`; logs: `~/Library/Logs/axiom/server.log`.
-- server port: 8904. LaunchAgent label: `local.axiom.server`. The Mini's deploy key: `~/.ssh/axiom_deploy_key`.
-- local development on the MacBook keeps its data in `./data` (git-ignored).
-- all scripts work with macOS's built-in bash 3.2; `DRY_RUN=1` prints what would run on the Mini.
+- code checkout on the Plotter Host: `~/axiom`; data directory (`AXIOM_HOME`): `~/axiom-data`; logs: `~/Library/Logs/axiom/server.log`.
+- server port: 8904. LaunchAgent label: `local.axiom.server`. The Plotter Host's deploy key: `~/.ssh/axiom_deploy_key`.
+- local development on the dev machine keeps its data in `./data` (git-ignored).
+- all scripts work with macOS's built-in bash 3.2; `DRY_RUN=1` prints what would run on the Plotter Host.
 
-Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that the NextDraw library installs and connects to the plotter there. The scripts were tested against a simulated Mini on the MacBook (local SSH stand-in and launchd stand-in), not yet against the real Mini.
+Still to verify on the Plotter Host: macOS version, chip (Apple silicon or Intel), and that the NextDraw library installs and connects to the plotter there. The scripts were tested against a simulated Plotter Host on the dev machine (local SSH stand-in and launchd stand-in), not yet against the real Plotter Host.
 
 # Plotter constraints
 These apply to every generated design and must be part of the LLM system prompt.
@@ -116,14 +116,14 @@ These apply to every generated design and must be part of the LLM system prompt.
 These details can be expanded and finetuned over time.
 
 # Pause and progress (spike, `scripts/spikes/plot_control.py`)
-Findings so far, from offline plot preview with nextdraw-api 1.7.5 (hardware run on the Mini still to do):
+Findings so far, from offline plot preview with nextdraw-api 1.7.5 (hardware run on the Plotter Host still to do):
 - **Pause from software works** in two ways, both ending the plot gracefully with error code 103 and returning an SVG with resume data:
   * worker **thread** in the server process: call `nd.transmit_pause_request()` from another thread (thread-safe event; no signals needed).
   * worker **subprocess**: `keyboard_pause = True` in the child's main thread, then send it SIGINT.
 - **Resume works**: `plot_setup(paused_svg)` + `mode = "res_plot"` finishes the remaining part. `res_read` reports the resume position in mm of pen-down travel.
 - **Live progress** can be read from another thread via `nd.plot_status.stats` (pen-up + pen-down travel). This is library-internal, not public API, so it is wrapped in one place and pinned to the tested library version. A preview run gives the total for a percentage.
 - During a resume the progress counter starts at 0 and jumps to the pause point once the already-plotted part is skipped; the dashboard shows progress as the maximum of the counter and the resume position.
-- Hardware questions for the Mini: real stop latency after a pause request, behaviour of the physical pause button (code 102), and homing before a resume.
+- Hardware questions for the Plotter Host: real stop latency after a pause request, behaviour of the physical pause button (code 102), and homing before a resume.
 
 # Plotter abstraction (`src/axiom/plotter/`)
 - `base.py` – the `PlotterBackend` interface and shared types (`PlotOptions`, `Estimate`, `PlotResult`, `PlotCode`, `ManualCommand`). Backends are synchronous and run one plot at a time: `plot()` blocks; `request_pause()` and `travel_mm()` may be called from other threads during a plot. Units are mm and seconds.
@@ -170,7 +170,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
 - httpx for LLM API calls
 - LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers Ollama, LM Studio, llama.cpp, vLLM and most cloud providers
 - frontend: **Svelte** (with Vite), built to static files that are served by FastAPI. TypeScript is kept on 6.x because svelte-check does not yet support TypeScript 7 on its own.
-- Node.js (LTS) on both machines: the MacBook for frontend development, the Mini to build the frontend during deploy
+- Node.js (LTS) on both machines: the dev machine for frontend development, the Plotter Host to build the frontend during deploy
 - uv installs and manages Python 3.12 itself on both machines
 - pytest, ruff; ty for type checking (optional, not blocking CI while it matures)
 - tests run without hardware:
@@ -178,9 +178,9 @@ The NextDraw software has no native paint-dipping support, so this project imple
   * interactive context: has **no** preview mode (`connect()` fails without a plotter), so the project wraps interactive motion behind its own interface with a simulated backend for tests and previews.
 
 # Network and security
-- the server binds to localhost (127.0.0.1) on the Mini. The GUI is reached from the MacBook through an SSH tunnel (`make tunnel`), so nothing is exposed on the shared LAN and the app needs no login of its own.
+- the server binds to localhost (127.0.0.1) on the Plotter Host. The GUI is reached from the dev machine through an SSH tunnel (`make tunnel`), so nothing is exposed on the shared LAN and the app needs no login of its own.
 - LAN access stays an explicit configuration option; enabling it would require adding authentication first.
-- SSH uses key-based authentication only. The Mini's GitHub deploy key is read-only and limited to this repository.
+- SSH uses key-based authentication only. The Plotter Host's GitHub deploy key is read-only and limited to this repository.
 - LLM-generated code only runs inside the sandbox described under Design generation.
 
 # Configuration
@@ -188,12 +188,12 @@ The NextDraw software has no native paint-dipping support, so this project imple
 - contains plotter settings exposed by the NextDraw API, including the **model** (default 9 = NextDraw 1117; determines travel limits), pen lift type and automatic homing
 - contains LLM settings (base URL, API key, model name)
 - contains server settings (bind address, port)
-- lives on the Mini, outside the code checkout; deployment settings for the scripts are separate (`deploy.env` on the MacBook, see Environments and deployment)
+- lives on the Plotter Host, outside the code checkout; deployment settings for the scripts are separate (`deploy.env` on the dev machine, see Environments and deployment)
 - contains persona settings (see Internal LLM settings)
 - contains additional, to be defined, settings
 
 # Storing projects
-- projects are stored on the Mini, in the data directory outside the code checkout (backup approach to be defined).
+- projects are stored on the Plotter Host, in the data directory outside the code checkout (backup approach to be defined).
 - each project lives in its own folder, for example:
   ```
   projects/<slug>/
