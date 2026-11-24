@@ -6,13 +6,22 @@ import os
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from axiom import __version__
+from axiom.api_plot import router as plot_router
 from axiom.config import Settings, ensure_dirs, load_settings
-from axiom.plotter import PlotManager, PlotOptions, PlotterBackend, create_backend
+from axiom.plotter import (
+    InvalidState,
+    PlotManager,
+    PlotOptions,
+    PlotterBackend,
+    PlotterBusy,
+    PlotterError,
+    create_backend,
+)
 
 # src/axiom/app.py -> repository root -> frontend/dist
 DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -63,9 +72,13 @@ def create_app(settings: Settings | None = None, backend: PlotterBackend | None 
             "plotter_model": settings.plotter.model,
         }
 
-    @app.get("/api/plotter")
-    def plotter_state() -> dict[str, object]:
-        return plotter.snapshot()
+    @app.exception_handler(PlotterError)
+    def plotter_error(request: Request, exc: PlotterError) -> JSONResponse:
+        # Wrong state or busy plotter: 409 Conflict; other plotter errors: 400.
+        status_code = 409 if isinstance(exc, InvalidState | PlotterBusy) else 400
+        return JSONResponse(status_code=status_code, content={"detail": str(exc)})
+
+    app.include_router(plot_router)
 
     dist = frontend_dist()
     if (dist / "index.html").exists():

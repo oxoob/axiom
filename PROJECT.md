@@ -131,7 +131,23 @@ Findings so far, from offline plot preview with nextdraw-api 1.7.5 (hardware run
 - `simulated.py` – no hardware: estimates come from the NextDraw plot preview (so simulated plots take as long as real ones, divided by `simulation_speed`), plots advance over time, can be paused and resumed (resume data stored on the SVG root), mimic the library's progress jump on resume, and manual commands update a simple machine state.
 - `manager.py` – `PlotManager`: one job at a time in a worker thread, with states idle → plotting → pausing → paused → plotting / idle, plus error. Progress is the maximum travel seen for the job, so it never goes backwards across a resume. A pause requested before the backend starts plotting is repeated until it lands. Manual commands are refused while plotting.
 - configuration: `plotter.backend` is `nextdraw` (default) or `simulated`; the environment variable `AXIOM_PLOTTER_BACKEND` overrides it. `make dev-api` uses the simulated plotter by default.
-- API so far: `GET /api/plotter` (manager snapshot); `GET /api/status` reports `plotting` from the manager. Endpoints to start, pause, resume and cancel plots and for manual controls come next, with the Plot Dashboard.
+- `models.py` – model name and travel per plotter model (from the library's model table).
+
+# Plot API and Plot Dashboard (phase 1)
+API (`src/axiom/api_plot.py`; JSON bodies, SVG sent as text):
+- `GET /api/machine` – model, name and travel. `GET /api/status` – version, `plotting`, backend.
+- `POST /api/plot/check` `{svg, name}` – pre-plot check (`src/axiom/svg_check.py`: well-formed, absolute width/height, fits the travel in either orientation, has shapes; warnings for px sizes, text and images) plus the offline estimate. Nothing is plotted.
+- `POST /api/plot` `{svg, name}` – checks again (422 with the check if it fails) and starts the plot.
+- `POST /api/plot/pause`, `/resume`, `/cancel` – return the manager snapshot; a request that doesn't fit the current state returns 409.
+- `POST /api/plotter/manual` `{command, distance_mm}` – pen up/down/toggle, go home, motors on/off, jog X/Y (mm, ±500); refused (409) while plotting.
+- `GET /api/plotter` – snapshot; `GET /api/plotter/events` – server-sent events with the snapshot on every change (0.5 s while plotting) and keepalives.
+
+Plot Dashboard (`frontend/src/PlotDashboard.svelte`):
+- choose an SVG → preview, size, shape count, estimated time and distance, errors and warnings; Start is enabled only when the check passes and the plotter is idle.
+- live status from the event stream (falls back to polling): state, progress bar, travel, elapsed and remaining time, resume position when paused; Pause, Resume, Cancel (with confirmation).
+- manual controls with a jog pad (1, 10 or 50 mm steps), disabled while plotting.
+- "remaining" is based on the estimate for the real plotter, also when the simulated plotter runs faster.
+- verified end to end on the simulated plotter in the browser (check, plot, pause, resume with no backwards progress, manual jog, oversized SVG rejected, phone width); not yet on the real NextDraw.
 
 # Paint reloading (phase 4)
 The NextDraw software has no native paint-dipping support, so this project implements it:

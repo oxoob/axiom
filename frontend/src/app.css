@@ -6,6 +6,8 @@
   --accent: #2f5d8a;
   --ok: #2e7d4f;
   --down: #b3412e;
+  --warn: #b7791f;
+  --card: #fffdf9;
   color-scheme: light dark;
   font-family: system-ui, -apple-system, sans-serif;
   line-height: 1.5;
@@ -20,6 +22,8 @@
     --accent: #7fb0e0;
     --ok: #6cc48f;
     --down: #e98a78;
+    --warn: #e0b25c;
+    --card: #22211e;
   }
 }
 
@@ -80,7 +84,7 @@ nav a.active {
 }
 
 main {
-  max-width: 60rem;
+  max-width: 72rem;
   padding: 1rem;
 }
 

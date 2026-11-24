@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { getStatus, type ServerStatus } from './api'
+  import { api, type ServerStatus } from './api'
+  import PlotDashboard from './PlotDashboard.svelte'
 
   const areas = [
     { id: 'projects', label: 'Projects', note: 'Create, list and open projects.', phase: 2 },
     { id: 'design', label: 'Design', note: 'The Robot and The Artist iterate on the artwork.', phase: 2 },
-    { id: 'plot', label: 'Plot', note: 'Plot an SVG and monitor progress.', phase: 1 },
+    { id: 'plot', label: 'Plot', note: 'Check an SVG, plot it and follow its progress.', phase: 1 },
     { id: 'config', label: 'Configuration', note: 'Edit and save the configuration.', phase: 1 },
   ] as const
 
@@ -23,7 +24,7 @@
 
   async function refresh() {
     try {
-      status = await getStatus()
+      status = await api.status()
       error = null
     } catch (e) {
       status = null
@@ -53,6 +54,7 @@
   <span class="status" class:ok={status} class:down={error}>
     {#if status}
       server {status.version} · {status.plotting ? 'plotting' : 'idle'}
+      {#if status.plotter_backend === 'simulated'}· simulated plotter{/if}
     {:else if error}
       server unreachable
     {:else}
@@ -63,11 +65,18 @@
 
 <main>
   <h2>{area.label}</h2>
-  <p>{area.note}</p>
-  <p class="muted">Placeholder — arrives in phase {area.phase}.</p>
+  <p class="muted">{area.note}</p>
+
+  {#if current === 'plot'}
+    <PlotDashboard />
+  {:else}
+    <p class="muted">Placeholder — arrives in phase {area.phase}.</p>
+  {/if}
 
   {#if current === 'config' && status}
     <dl>
+      <dt>Plotter backend</dt>
+      <dd>{status.plotter_backend}</dd>
       <dt>Plotter model</dt>
       <dd>{status.plotter_model}</dd>
       <dt>Plotter library (nextdraw-api)</dt>
