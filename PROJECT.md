@@ -59,7 +59,13 @@ Running on the Mini:
 - the Mini must not sleep during a plot: system sleep is disabled via power settings, and the server additionally holds a sleep assertion (`caffeinate`) while plotting.
 - the USB serial connection to the AxiDraw is opened by the server only; deploys and restarts check that no plot is running first.
 
-Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that pyaxidraw installs and connects to the plotter there.
+Defaults (set in `deploy.env` / `config.example.yaml`):
+- code checkout on the Mini: `~/axiom`; data directory (`AXIOM_HOME`): `~/axiom-data`; logs: `~/Library/Logs/axiom/server.log`.
+- server port: 8904. LaunchAgent label: `local.axiom.server`. The Mini's deploy key: `~/.ssh/axiom_deploy_key`.
+- local development on the MacBook keeps its data in `./data` (git-ignored).
+- all scripts work with macOS's built-in bash 3.2; `DRY_RUN=1` prints what would run on the Mini.
+
+Still to verify on the Mini: macOS version, chip (Apple silicon or Intel), and that pyaxidraw installs and connects to the plotter there. The scripts were tested against a simulated Mini on the MacBook (local SSH stand-in and launchd stand-in), not yet against the real Mini.
 
 # Plotter constraints
 These apply to every generated design and must be part of the LLM system prompt.
@@ -126,7 +132,7 @@ The AxiDraw software has no native paint-dipping support, so this project implem
 - FastAPI + uvicorn for the server
 - httpx for LLM API calls
 - LLM access through a single **OpenAI-compatible** client (base URL + API key + model in config); this covers Ollama, LM Studio, llama.cpp, vLLM and most cloud providers
-- frontend: **Svelte** (with Vite), built to static files that are served by FastAPI
+- frontend: **Svelte** (with Vite), built to static files that are served by FastAPI. TypeScript is kept on 6.x because svelte-check does not yet support TypeScript 7 on its own.
 - Node.js (LTS) on both machines: the MacBook for frontend development, the Mini to build the frontend during deploy
 - uv installs and manages Python 3.12 itself on both machines
 - pytest, ruff; ty for type checking (optional, not blocking CI while it matures)

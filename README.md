@@ -1,0 +1,35 @@
+# axiom
+
+LLM-assisted generative line art for the AxiDraw pen plotter (the 904 Art Project).
+See [PROJECT.md](PROJECT.md) for the plan.
+
+Development happens on the MacBook Pro; the app runs on the Mac Mini that has the plotter attached.
+
+## Local development
+
+Requirements: [uv](https://docs.astral.sh/uv/) and Node.js. uv provides Python 3.12.
+
+```bash
+make install     # Python and frontend dependencies
+make dev-api     # API server with auto-reload on http://127.0.0.1:8904 (data in ./data)
+make dev-web     # Vite dev server on http://localhost:5173, proxies /api to the API server
+make check       # ruff, ty (non-blocking), svelte-check, pytest
+make build-web   # build the frontend into frontend/dist (served by the API server)
+```
+
+## Mac Mini
+
+One-time: copy `deploy.env.example` to `deploy.env` and fill in the Mini's host name.
+The Mini needs Remote Login enabled, your SSH key (`ssh-copy-id <mini>`) and Homebrew.
+
+```bash
+make setup-mini            # tools, deploy key, clone, data dirs, LaunchAgent, power settings
+make deploy                # install latest origin/main; REF=<tag|commit> for a specific version
+make start | stop | restart | status
+make logs                  # follow the server log
+make tunnel                # SSH tunnel + open the GUI at http://localhost:8904
+make ssh-run CMD='...'     # run a command in the deployed checkout
+```
+
+`deploy`, `stop` and `restart` refuse while a plot is running; add `FORCE=1` to override.
+Add `DRY_RUN=1` to any Mini target to print what would run on the Mini instead.

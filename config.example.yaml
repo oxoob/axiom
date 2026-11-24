@@ -1,0 +1,14 @@
+# axiom configuration — copy to $AXIOM_HOME/config.yaml (default: ~/axiom-data/config.yaml).
+# Every setting is optional; omitted settings use the defaults shown here.
+
+server:
+  host: 127.0.0.1   # localhost only; reach the GUI through `make tunnel`
+  port: 8904
+
+axidraw:
+  # 1 = AxiDraw V2 or V3, 2 = V3/A3 or SE/A3, 3 = V3 XLX, 4 = MiniKit, 5 = SE/A1, 6 = SE/A2
+  model: 1
+  # 1 = default for the model, 2 = standard servo, 3 = narrow-band brushless servo
+  penlift: 1
+  # USB serial port or AxiDraw name; null = use the first plotter found
+  port: null

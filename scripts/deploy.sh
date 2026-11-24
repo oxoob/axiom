@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Deploy to the Mac Mini: make deploy [REF=<tag|commit|branch>] [FORCE=1]
+# Installs the latest origin/$BRANCH by default; REF deploys a specific version or rolls back.
+source "$(dirname "$0")/lib.sh"
+
+info "Deploying ${REF:-origin/$BRANCH} to $TARGET"
+remote <<'EOF'
+cd "$APP_DIR"
+refuse_if_plotting "deploy"
+git fetch --quiet --tags --prune origin
+git checkout --quiet --detach "${REF:-origin/$BRANCH}"
+say "checked out $(git log -1 --format='%h %s')"
+uv sync --quiet --frozen --no-dev
+say "python environment synced"
+(cd frontend && npm ci --silent --no-audit --no-fund && npm run --silent build >/dev/null)
+say "frontend built"
+install_plist
+service_restart
+wait_healthy
+EOF
