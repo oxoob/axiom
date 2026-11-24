@@ -93,7 +93,7 @@ def test_errors(text: str, message: str) -> None:
 
 def test_text_and_images_are_warnings() -> None:
     body = '<path d="M0 0L10 10"/><text>hi</text><image href="x.png"/>'
-    result = check_svg(svg('width="10mm" height="10mm"', body), NEXTDRAW_1117)
+    result = check_svg(svg('width="10mm" height="10mm" viewBox="0 0 10 10"', body), NEXTDRAW_1117)
     assert result.ok
     assert len(result.warnings) == 2
 
@@ -107,3 +107,11 @@ def test_entities_are_not_expanded() -> None:
     )
     result = check_svg(bomb, NEXTDRAW_1117)
     assert result.ok
+
+
+def test_mm_size_without_viewbox_warns_about_px_coordinates() -> None:
+    result = check_svg(svg('width="100mm" height="80mm"'), NEXTDRAW_1117)
+    assert result.ok
+    assert any('viewBox="0 0 100 80"' in w for w in result.warnings)
+    with_viewbox = check_svg(svg('width="100mm" height="80mm" viewBox="0 0 100 80"'), NEXTDRAW_1117)
+    assert with_viewbox.warnings == []

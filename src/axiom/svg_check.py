@@ -123,6 +123,12 @@ def _check_size(root: etree._Element, machine: ModelInfo, result: SvgCheck) -> N
         result.warnings.append(
             "width/height in px: assumed 96 px per inch; use mm for exact physical size"
         )
+    elif root.get("viewBox") is None and not {width[1], height[1]} & {"", "px"}:
+        # Without a viewBox, coordinates are CSS px (0.26 mm) even when width is in mm.
+        result.warnings.append(
+            f"no viewBox: drawing coordinates are in px (1/96 in), not {width[1]}; add "
+            f'viewBox="0 0 {result.width_mm:g} {result.height_mm:g}" to draw in mm'
+        )
     if not machine.fits(result.width_mm, result.height_mm):
         result.errors.append(
             f"page {result.width_mm:.0f} × {result.height_mm:.0f} mm does not fit the "

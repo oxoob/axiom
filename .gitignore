@@ -26,8 +26,8 @@ deploy.env
 logs/
 
 # Local development data (on the Mini, data lives outside the checkout)
-data/
-projects/
+/data/
+/projects/
 
 # Vendor manual: available online at https://axidraw.com/guide
 AxiDraw_Guide_*.pdf

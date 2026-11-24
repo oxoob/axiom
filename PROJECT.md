@@ -215,6 +215,20 @@ The NextDraw software has no native paint-dipping support, so this project imple
 - the artwork is stored in SVG
 - a thumbnail (representation) is stored in PNG
 
+Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
+- `project.yaml`: title, size (mm), surface, `tools` (one per layer: kind, name, width, colour, capacity in mm of drawing per dip), `special_areas` (name, kind paint/water/rag/other, position and dip depth, taught later), notes, created/updated, `final_iteration`, `format` version.
+- the folder name (slug) comes from the title when the project is created and never changes; duplicates get `-2`, `-3`, ...
+- `config.yaml`: per-project plot settings (pen heights, speeds, path ordering); unset values use the machine defaults.
+- `conversation.jsonl`: one message per line: id, time, role (`artist`, `robot`, `system`), text, and the iteration it produced or refers to. A torn last line (crash mid-write) is skipped.
+- `iterations/NNN/iteration.yaml`: number, **parent** (the iteration it was based on; null for a fresh start, so the history can branch), summary, the conversation message that produced it, status (`ok`, or `error` with the error text when the generator failed; the generator is kept either way), and the SVG check and plot estimate at creation time.
+- every write goes to a temporary file and is renamed into place; an iteration exists only once its `iteration.yaml` is written, so a crash never leaves a half iteration.
+- finalizing copies the iteration's `out.svg` to `final.svg` and its `preview.png` (if any) to `thumbnail.png`.
+- deleting moves the project to `projects/.trash/<slug>-<time>`; the app never removes it.
+- SVGs are served with a Content-Security-Policy that blocks scripts, since they can be LLM-generated.
+- the SVG check warns when width/height are in mm but there is no viewBox (coordinates would then be px, not mm). This mistake showed up in the first live test.
+- API: `GET/POST /api/projects`, `GET/PATCH/DELETE /api/projects/{slug}`, `GET/PUT …/plot-settings`, `GET/POST …/conversation`, `GET/POST …/iterations`, `GET …/iterations/{n}` and `…/{n}/out.svg|generator.py|preview.png`, `POST …/finalize`, `GET …/final.svg|thumbnail.png`.
+- not yet: the Projects Area UI, and backups of the projects folder.
+
 # Initialize a project
 - Set the size
 - Set the surface (paper/canvas/...)

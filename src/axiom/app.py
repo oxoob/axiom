@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 
 from axiom import __version__
 from axiom.api_plot import router as plot_router
+from axiom.api_projects import router as projects_router
 from axiom.config import Settings, ensure_dirs, load_settings
 from axiom.plotter import (
     InvalidState,
@@ -21,6 +22,13 @@ from axiom.plotter import (
     PlotterBusy,
     PlotterError,
     create_backend,
+)
+from axiom.projects import (
+    InvalidOperation,
+    IterationNotFound,
+    ProjectError,
+    ProjectNotFound,
+    ProjectStore,
 )
 
 # src/axiom/app.py -> repository root -> frontend/dist
@@ -56,6 +64,7 @@ def create_app(settings: Settings | None = None, backend: PlotterBackend | None 
         backend or create_backend(settings.plotter), PlotOptions.from_settings(settings.plotter)
     )
     app.state.plotter = plotter
+    app.state.projects = ProjectStore(settings.projects_dir)
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -78,7 +87,18 @@ def create_app(settings: Settings | None = None, backend: PlotterBackend | None 
         status_code = 409 if isinstance(exc, InvalidState | PlotterBusy) else 400
         return JSONResponse(status_code=status_code, content={"detail": str(exc)})
 
+    @app.exception_handler(ProjectError)
+    def project_error(request: Request, exc: ProjectError) -> JSONResponse:
+        if isinstance(exc, ProjectNotFound | IterationNotFound):
+            status_code, detail = 404, f"not found: {exc}"
+        elif isinstance(exc, InvalidOperation):
+            status_code, detail = 409, str(exc)
+        else:
+            status_code, detail = 400, str(exc)
+        return JSONResponse(status_code=status_code, content={"detail": detail})
+
     app.include_router(plot_router)
+    app.include_router(projects_router)
 
     dist = frontend_dist()
     if (dist / "index.html").exists():
