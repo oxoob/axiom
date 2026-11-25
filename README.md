@@ -27,6 +27,9 @@ or try it without a model: `AXIOM_LLM_BACKEND=fake make dev-api`.
 against several models and writes a report to `bench-out/<time>/report.html`: success, repairs,
 thinking and total time, reasoning length, keep-intact and layer checks, oMLX memory, and a
 blind A/B sheet to judge the drawings. `--home` is the data folder with the LLM settings.
+On oMLX it loads one model at a time (other models are unloaded during the run and loaded
+again at the end; `--no-isolate` to skip), and marks models whose own peak memory exceeds
+`--memory-budget` (default 16 GB).
 
 ```bash
 uv run python scripts/bench_models.py --home data/demo --dry-run
