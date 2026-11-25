@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 1  # the project folder's format (STORE_FORMAT in the store)
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -100,6 +100,8 @@ class Project(ProjectCreate):
     updated: datetime
     final_iteration: int | None = None
     finalized: datetime | None = None
+    # Archived by hand at this time; every change clears it (the project is active again).
+    archived_at: datetime | None = None
 
 
 class ProjectSummary(_Model):
@@ -113,6 +115,7 @@ class ProjectSummary(_Model):
     final_iteration: int | None
     has_final: bool
     has_thumbnail: bool
+    archived: bool = False  # unchanged for longer than the archive cutoff
 
 
 class PlotSettings(_Model):

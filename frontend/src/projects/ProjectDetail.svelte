@@ -122,12 +122,21 @@
     })
   }
 
+  function bringBack() {
+    run('Bring back', async () => {
+      project = await projects.bringBack(slug)
+      notice = { kind: 'ok', text: 'The project is active again.' }
+    })
+  }
+
   function scrollToIteration(n: number) {
     document.getElementById(`iteration-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 </script>
 
-<p><a href="#/projects">← Projects</a></p>
+<p>
+  {#if project?.archived}<a href="#/projects/_archive">← Archive</a>{:else}<a href="#/projects">← Projects</a>{/if}
+</p>
 
 {#if error}
   <p class="msg error">Could not load project: {error}</p>
@@ -145,9 +154,18 @@
     <div class="buttons">
       <button class="primary" onclick={() => go(`design/${slug}`)}>Open in Design</button>
       <button onclick={() => go(`projects/${slug}/edit`)}>Edit</button>
+      <a class="button" href={projects.exportUrl(slug)} download
+        title="Download everything about this project as one file">Export</a>
       <button class="danger" onclick={remove} disabled={busy}>Delete</button>
     </div>
   </header>
+
+  {#if project.archived}
+    <p class="msg archived">
+      Archived: unchanged since {formatDate(project.updated)}. Any change makes it active again.
+      <button onclick={bringBack} disabled={busy}>Bring back</button>
+    </p>
+  {/if}
 
   {#if notice}<p class="msg {notice.kind}" role="status">{notice.text}</p>{/if}
 

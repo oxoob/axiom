@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError, version
@@ -14,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from axiom import __version__
 from axiom.api_design import router as design_router
 from axiom.api_plot import router as plot_router
+from axiom.api_projects import imports_router
 from axiom.api_projects import router as projects_router
 from axiom.config import Settings, ensure_dirs, load_settings
 from axiom.design import DesignBusy, DesignManager
@@ -34,6 +36,9 @@ from axiom.projects import (
     ProjectNotFound,
     ProjectStore,
 )
+from axiom.projects.exchange import ProjectImports
+
+logger = logging.getLogger(__name__)
 
 # src/axiom/app.py -> repository root -> frontend/dist
 DEFAULT_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
@@ -73,6 +78,9 @@ def create_app(
     )
     app.state.plotter = plotter
     app.state.projects = ProjectStore(settings.projects_dir)
+    app.state.imports = ProjectImports(settings.home, app.state.projects, settings.plotter.model)
+    if removed := app.state.imports.cleanup_stale():
+        logger.info("removed %d stale staged import(s)", removed)
     app.state.design = DesignManager(
         app.state.projects,
         lambda: app.state.settings,  # re-read: the configuration can change at runtime
@@ -117,6 +125,7 @@ def create_app(
 
     app.include_router(plot_router)
     app.include_router(projects_router)
+    app.include_router(imports_router)
     app.include_router(design_router)
 
     dist = frontend_dist()

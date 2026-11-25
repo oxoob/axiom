@@ -7,7 +7,9 @@
   const [first, second] = $derived(route.parts)
 </script>
 
-{#if first === 'new'}
+{#if first === '_archive'}
+  <ProjectList archive />
+{:else if first === 'new'}
   <ProjectForm />
 {:else if first && second === 'edit'}
   {#key first}<ProjectForm slug={first} />{/key}

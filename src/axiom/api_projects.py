@@ -1,16 +1,21 @@
-"""Projects API: projects, plot settings, conversation, iterations and the final artwork."""
+"""Projects API: projects, plot settings, conversation, iterations, the final artwork,
+export and import (`axiom.projects.exchange`), and the archive."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
+from axiom.config import Settings
 from axiom.plotter import PlotManager
 from axiom.plotter.models import ModelInfo, model_info
 from axiom.preview import (
@@ -27,6 +32,7 @@ from axiom.projects import (
     ProjectStore,
     ProjectUpdate,
 )
+from axiom.projects.exchange import MAX_UNPACKED, ProjectImports, export_project
 from axiom.svg_check import check_svg
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,7 @@ SVG_HEADERS = {
 }
 
 router = APIRouter(prefix="/api/projects")
+imports_router = APIRouter(prefix="/api/imports")
 
 
 def get_store(request: Request) -> ProjectStore:
@@ -54,7 +61,21 @@ def get_manager(request: Request) -> PlotManager:
     return request.app.state.plotter
 
 
+def get_settings(request: Request) -> Settings:
+    return request.app.state.settings
+
+
+def get_imports(request: Request) -> ProjectImports:
+    return request.app.state.imports
+
+
+def archive_after(settings: Settings) -> timedelta:
+    return timedelta(days=settings.projects.archive_after_days)
+
+
 Store = Annotated[ProjectStore, Depends(get_store)]
+AppSettings = Annotated[Settings, Depends(get_settings)]
+Imports = Annotated[ProjectImports, Depends(get_imports)]
 Machine = Annotated[ModelInfo, Depends(get_machine)]
 Manager = Annotated[PlotManager, Depends(get_manager)]
 
@@ -117,8 +138,9 @@ def _file(path: Path, media_type: str) -> FileResponse:
 
 
 @router.get("")
-def list_projects(store: Store) -> list[dict[str, Any]]:
-    return [s.model_dump(mode="json") for s in store.list_projects()]
+def list_projects(store: Store, settings: AppSettings) -> list[dict[str, Any]]:
+    """All projects; `archived`: archived by hand, or unchanged for longer than the cutoff."""
+    return [s.model_dump(mode="json") for s in store.list_projects(archive_after(settings))]
 
 
 @router.post("", status_code=201)
@@ -129,8 +151,34 @@ def create_project(body: ProjectCreate, store: Store, machine: Machine) -> dict[
 
 
 @router.get("/{slug}")
-def get_project(slug: str, store: Store) -> dict[str, Any]:
-    return store.to_json(slug)
+def get_project(slug: str, store: Store, settings: AppSettings) -> dict[str, Any]:
+    return {**store.to_json(slug), "archived": store.is_archived(slug, archive_after(settings))}
+
+
+@router.post("/{slug}/archive")
+def archive_project(slug: str, store: Store, settings: AppSettings) -> dict[str, Any]:
+    """Archive the project now; its next change (or Bring back) makes it active again."""
+    store.archive(slug)
+    return get_project(slug, store, settings)
+
+
+@router.post("/{slug}/bring-back")
+def bring_back(slug: str, store: Store, settings: AppSettings) -> dict[str, Any]:
+    """Mark an archived project as changed now: it is active again."""
+    store.touch(slug)
+    return get_project(slug, store, settings)
+
+
+@router.get("/{slug}/export")
+def export(slug: str, store: Store, settings: AppSettings) -> FileResponse:
+    """Download everything about the project as one .axiom.zip file."""
+    path, filename = export_project(store, slug, settings)
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=filename,
+        background=BackgroundTask(path.unlink, missing_ok=True),
+    )
 
 
 @router.patch("/{slug}")
@@ -265,3 +313,55 @@ def final_svg(slug: str, store: Store) -> FileResponse:
 @router.get("/{slug}/thumbnail.png")
 def thumbnail(slug: str, store: Store, width: PreviewWidth = None) -> Response:
     return _png(lambda: ensure_thumbnail(store, slug), width)
+
+
+# --- import --------------------------------------------------------------------------------
+
+
+class ImportDecisions(BaseModel):
+    decisions: dict[str, str] = Field(default_factory=dict)
+
+
+@imports_router.post("", status_code=201)
+async def upload_import(
+    request: Request,
+    imports: Imports,
+    filename: Annotated[str, Query(min_length=1, max_length=200)] = "project.axiom.zip",
+) -> dict[str, Any]:
+    """Stage an export (the zip file as the request body) and report what importing it does.
+
+    Nothing is imported yet: `POST /api/imports/{id}` does that, with the decisions."""
+    import_id, path = imports.new_upload()
+    size = 0
+    try:
+        with path.open("wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_UNPACKED:
+                    raise HTTPException(413, "the file is larger than 1 GB")
+                out.write(chunk)
+    except BaseException:
+        imports.cancel(import_id)
+        raise
+    report = await run_in_threadpool(imports.stage, import_id, filename)
+    return report.to_dict()
+
+
+@imports_router.get("/{import_id}")
+def get_import(import_id: str, imports: Imports) -> dict[str, Any]:
+    return imports.report(import_id).to_dict()
+
+
+@imports_router.post("/{import_id}")
+def commit_import(import_id: str, body: ImportDecisions, imports: Imports) -> dict[str, Any]:
+    """Import the staged project with these decisions (defaults for the ones left out)."""
+    project = imports.commit(import_id, body.decisions)
+    if project is None:
+        return {"imported": False, "project": None}
+    return {"imported": True, "project": project.model_dump(mode="json")}
+
+
+@imports_router.delete("/{import_id}")
+def cancel_import(import_id: str, imports: Imports) -> dict[str, Any]:
+    imports.cancel(import_id)
+    return {"cancelled": True}

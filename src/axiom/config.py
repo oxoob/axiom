@@ -104,6 +104,11 @@ class DesignSettings(_Section):
     history_messages: int = Field(default=24, ge=2, le=500)
 
 
+class ProjectsSettings(_Section):
+    # Projects unchanged for this many days are archived: hidden until the archive is browsed.
+    archive_after_days: int = Field(default=30, ge=1, le=3650)
+
+
 class Settings(_Section):
     home: Path = DEFAULT_HOME
     server: ServerSettings = ServerSettings()
@@ -111,6 +116,7 @@ class Settings(_Section):
     llm: LLMSettings = LLMSettings()
     persona: PersonaSettings = PersonaSettings()
     design: DesignSettings = DesignSettings()
+    projects: ProjectsSettings = ProjectsSettings()
 
     @property
     def config_file(self) -> Path:

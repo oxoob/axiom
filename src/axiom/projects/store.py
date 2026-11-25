@@ -14,7 +14,12 @@ Layout (one folder per project under the projects directory):
         preview.png           simulated render (axiom.preview), rendered on demand
       final.svg               copy of the finalized iteration's SVG
       thumbnail.png           copy of the finalized iteration's preview
+      .import/<time>/         what an import set aside (axiom.projects.exchange)
     .trash/                   deleted projects, moved here (never removed by the app)
+
+The folder's format is `STORE_FORMAT` (stored as `format` in project.yaml). A new optional
+field with a default needs no new format; anything else (a renamed or removed field, a new
+meaning, a new layout) raises it and adds a migration in `axiom.projects.exchange`.
 
 Writes go to a temporary file first and are then renamed into place, so a crash never
 leaves a half-written YAML or SVG. Iteration numbers are claimed by creating the iteration
@@ -30,6 +35,7 @@ import shutil
 import tempfile
 import threading
 import unicodedata
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +43,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from axiom.projects.models import (
+    FORMAT_VERSION,
     SLUG_RE,
     Iteration,
     Message,
@@ -62,6 +69,8 @@ REASONING_FILE = "reasoning.txt"
 FINAL_SVG = "final.svg"
 THUMBNAIL = "thumbnail.png"
 TRASH_DIR = ".trash"
+IMPORT_DIR = ".import"  # in a project: what an import set aside
+STORE_FORMAT = FORMAT_VERSION
 
 IterationFile = Literal["generator", "svg", "preview", "reasoning"]
 _ITERATION_FILES: dict[str, str] = {
@@ -122,6 +131,14 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     return data
 
 
+def archived(project: Project, archive_after: timedelta | None) -> bool:
+    """Archived: by hand (every change clears `archived_at`), or unchanged for longer than
+    `archive_after`."""
+    if project.archived_at is not None:
+        return True
+    return archive_after is not None and project.updated < now() - archive_after
+
+
 def _iteration_dirname(number: int) -> str:
     return f"{number:03d}"
 
@@ -151,9 +168,19 @@ class ProjectStore:
             raise IterationNotFound(f"{slug} iteration {number}")
         return path
 
+    @property
+    def lock(self) -> threading.RLock:
+        """Held while a project changes; hold it to read a project consistently."""
+        return self._lock
+
+    def path(self, slug: str) -> Path:
+        """The project's folder."""
+        return self._dir(slug)
+
     # projects
 
-    def list_projects(self) -> list[ProjectSummary]:
+    def list_projects(self, archive_after: timedelta | None = None) -> list[ProjectSummary]:
+        """All projects, newest change first, with `archived` (see `archived`)."""
         summaries = []
         for path in sorted(self.root.iterdir()):
             if path.name.startswith(".") or not (path / PROJECT_FILE).is_file():
@@ -181,13 +208,15 @@ class ProjectStore:
                     final_iteration=project.final_iteration,
                     has_final=(path / FINAL_SVG).is_file(),
                     has_thumbnail=(path / THUMBNAIL).is_file(),
+                    archived=archived(project, archive_after),
                 )
             )
         return sorted(summaries, key=lambda s: s.updated, reverse=True)
 
-    def create(self, spec: ProjectCreate) -> Project:
+    def claim_slug(self, base: str) -> tuple[str, Path]:
+        """A free project name from `base` (`-2`, `-3`, ... when taken): its folder is created."""
         with self._lock:
-            base = slugify(spec.title)
+            base = slugify(base) if not SLUG_RE.match(base) else base
             for n in range(1, 1000):
                 slug = base if n == 1 else f"{base[:46]}-{n}"
                 path = self.root / slug
@@ -195,9 +224,12 @@ class ProjectStore:
                     path.mkdir()
                 except FileExistsError:
                     continue
-                break
-            else:
-                raise InvalidOperation(f"no free project name for {spec.title!r}")
+                return slug, path
+            raise InvalidOperation(f"no free project name for {base!r}")
+
+    def create(self, spec: ProjectCreate) -> Project:
+        with self._lock:
+            slug, path = self.claim_slug(slugify(spec.title))
             (path / ITERATIONS_DIR).mkdir()
             stamp = now()
             project = Project(**spec.model_dump(), slug=slug, created=stamp, updated=stamp)
@@ -215,6 +247,7 @@ class ProjectStore:
             data = project.model_dump()
             data.update(changes.model_dump(exclude_unset=True))
             data["updated"] = now()
+            data["archived_at"] = None  # a change ends a hand archive
             updated = Project.model_validate(data)
             _write_yaml(self._dir(slug) / PROJECT_FILE, updated)
             return updated
@@ -236,7 +269,28 @@ class ProjectStore:
     def _touch(self, slug: str) -> None:
         project = self.get(slug)
         project.updated = now()
+        project.archived_at = None  # a change ends a hand archive
         _write_yaml(self._dir(slug) / PROJECT_FILE, project)
+
+    def touch(self, slug: str) -> Project:
+        """Mark the project as changed now: it is active again (also if archived by hand)."""
+        with self._lock:
+            project = self.get(slug)
+            project.updated = now()
+            project.archived_at = None
+            _write_yaml(self._dir(slug) / PROJECT_FILE, project)
+            return project
+
+    def archive(self, slug: str) -> Project:
+        """Archive the project by hand; its next change makes it active again."""
+        with self._lock:
+            project = self.get(slug)
+            project.archived_at = now()
+            _write_yaml(self._dir(slug) / PROJECT_FILE, project)  # `updated` stays as it is
+            return project
+
+    def is_archived(self, slug: str, archive_after: timedelta | None) -> bool:
+        return archived(self.get(slug), archive_after)
 
     # plot settings
 
@@ -423,6 +477,7 @@ class ProjectStore:
             project = self.get(slug)
             project.final_iteration = number
             project.finalized = project.updated = now()
+            project.archived_at = None
             _write_yaml(project_dir / PROJECT_FILE, project)
             return project
 
@@ -435,6 +490,7 @@ class ProjectStore:
             project = self.get(slug)
             project.final_iteration = project.finalized = None
             project.updated = now()
+            project.archived_at = None
             _write_yaml(project_dir / PROJECT_FILE, project)
             return project
 

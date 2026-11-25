@@ -54,3 +54,6 @@ design:
   generator_memory_mb: 1024
   os_sandbox: auto           # macOS sandbox-exec: auto, required or off
   history_messages: 24       # conversation messages sent to the LLM
+
+projects:
+  archive_after_days: 30     # unchanged this long: archived (hidden until you browse the archive)

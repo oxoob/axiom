@@ -172,6 +172,10 @@ async function request<T>(method: string, url: string, body?: unknown): Promise<
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
+  return parse<T>(response)
+}
+
+async function parse<T>(response: Response): Promise<T> {
   const data = await response.json().catch(() => null)
   if (!response.ok) {
     const detail = data && typeof data === 'object' && 'detail' in data ? data.detail : null
@@ -252,6 +256,8 @@ export interface ProjectSummary {
   final_iteration: number | null
   has_final: boolean
   has_thumbnail: boolean
+  /** Unchanged for longer than the archive cutoff: shown only in the archive. */
+  archived: boolean
 }
 
 export interface Iteration {
@@ -301,6 +307,8 @@ export interface Project extends ProjectInput {
   messages: number
   has_final: boolean
   has_thumbnail: boolean
+  /** Unchanged for longer than the archive cutoff (default 30 days). */
+  archived: boolean
 }
 
 export interface Message {
@@ -350,11 +358,64 @@ export const projects = {
   unfinalize: (slug: string) => request<Project>('DELETE', `${projectPath(slug)}/finalize`),
   setPlotSettings: (slug: string, settings: PlotSettings) =>
     request<PlotSettings>('PUT', `${projectPath(slug)}/plot-settings`, settings),
+  /** Archive the project now; its next change (or Bring back) makes it active again. */
+  archive: (slug: string) => request<Project>('POST', `${projectPath(slug)}/archive`),
+  /** Mark an archived project as changed now: it is active again. */
+  bringBack: (slug: string) => request<Project>('POST', `${projectPath(slug)}/bring-back`),
+  /** Download link for the project's export (.axiom.zip). */
+  exportUrl: (slug: string) => `${projectPath(slug)}/export`,
   async iterationSvgText(slug: string, n: number): Promise<string> {
     const response = await fetch(projectUrls.iterationSvg(slug, n))
     if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, null)
     return response.text()
   },
+}
+
+// --- Import ----------------------------------------------------------------------------
+
+export interface ImportFinding {
+  level: 'info' | 'warning'
+  text: string
+}
+
+export interface ImportDecision {
+  id: string
+  question: string
+  options: { value: string; label: string }[]
+  default: string
+}
+
+/** What importing an export would do: automatic changes, and the decisions it needs. */
+export interface ImportReport {
+  id: string
+  filename: string
+  title: string
+  slug: string
+  target_slug: string
+  created: string | null
+  exported: string | null
+  exported_by: string | null
+  store_format: number
+  files: number
+  size: number
+  set_aside: number
+  findings: ImportFinding[]
+  decisions: ImportDecision[]
+}
+
+export const imports = {
+  /** Upload an export; nothing is imported until `commit`. */
+  async upload(file: File): Promise<ImportReport> {
+    const response = await fetch(`/api/imports?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/zip' },
+      body: file,
+    })
+    return parse<ImportReport>(response)
+  },
+  commit: (id: string, decisions: Record<string, string>) =>
+    request<{ imported: boolean; project: Project | null }>('POST', `/api/imports/${id}`, { decisions }),
+  cancel: (id: string) => request<{ cancelled: boolean }>('DELETE', `/api/imports/${id}`),
 }
 
 // --- Design ----------------------------------------------------------------------------

@@ -227,7 +227,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
 - contains additional, to be defined, settings
 
 # Storing projects
-- projects are stored on the Plotter Host, in the data directory outside the code checkout (backup approach to be defined).
+- projects are stored on the Plotter Host, in the data directory outside the code checkout. A project leaves the app as an export (see Export, import and archive).
 - each project lives in its own folder, for example:
   ```
   projects/<slug>/
@@ -266,7 +266,36 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
   * list: cards with a cover (thumbnail, else final SVG, else the newest iteration's SVG), size, iteration count and final badge.
   * new / edit: title, page size presets (A5, A4, A3, Letter, squares, custom) with orientation and a live check against the plotter travel, surface, one tool per layer (kind, name, width, colour, mm per dip), special areas, notes.
   * project page: iterations newest first with preview, "based on #n" links, status and error, estimate and check warnings; actions Plot (hands the SVG to the Plot Dashboard), Make final, SVG, Generator; final artwork; tools and special areas; the conversation with links to iterations; Edit and Delete (to trash, with confirmation). "Open in Design" opens the project in the Design Area.
-- not yet: editing a generator script by hand, and backups of the projects folder.
+- not yet: editing a generator script by hand.
+
+# Export, import and archive
+Implementation: `src/axiom/projects/exchange.py`, API in `src/axiom/api_projects.py`, UI in `frontend/src/projects/` (`ImportProject.svelte`, `ProjectList.svelte`).
+
+**Export** (`GET /api/projects/{slug}/export`; Export on each project card and on the project page): one `<slug>-<yyyymmdd>.axiom.zip` with
+- `manifest.json`: `kind: axiom-project`, `export_version` (the zip wrapper, 1), `store_format` (the project folder's format, `STORE_FORMAT` = `format` in project.yaml, 1), app versions (axiom, system prompt, preview renderer), the plotter (special area positions belong to it), the design context at export time (persona, design settings, default LLM model: for information, never applied; never the API key or LLM URL), and each file's path, size and sha256;
+- `project/`: the project folder exactly as stored: previews, reasoning, failed iterations and an earlier import's `.import/` included.
+
+**Import** (Import project on the Projects page): two steps, so nothing lands before the user has seen what will happen.
+1. `POST /api/imports?filename=…` (the zip as the body) unpacks into `<home>/.imports/<id>/`, migrates, loads every file the way this version understands it and returns a report: notes (info), warnings, and decisions.
+2. `POST /api/imports/{id}` with `{decisions}` moves the project into place; `DELETE` cancels. Staged imports older than a day are removed when the server starts.
+
+How differences between versions are resolved:
+- older folder format: migrated (`MIGRATIONS`, one step per format), automatic;
+- missing fields (older export): defaults, automatic (info);
+- fields this version doesn't know (newer export), at any depth (e.g. `tools[].brush_shape`): left out, the original file kept in `.import/<time>/original/` (warning);
+- values this version can't use (e.g. an area kind it doesn't have): reset to the default, original kept (warning); a required value that can't be used removes its list item (e.g. one special area), or refuses the import when it is project.yaml's own (title, size);
+- files and folders this version doesn't know: kept as they are in `.import/<time>/unknown/` (warning);
+- unreadable iterations or conversation lines: set aside in `.import/<time>/unreadable/`, the rest imports (warning);
+- iteration flags (has SVG, preview, reasoning) are corrected to the files present; a final artwork whose iteration is missing is dropped (warning);
+- **decisions**: damaged files (checksum differs; default cancel), a newer folder format (import what this version understands, or cancel), the same project already here (same slug and created; keep both as `<slug>-2` (default), or replace: the one here moves to the trash). A different project with the same name is imported beside it automatically;
+- an export from another plotter model: special area positions cleared (warning, old values listed); same model: kept (info: check with Go to);
+- a zip without manifest (a project folder zipped by hand): found by its project.yaml.
+
+After the import the project is active (`updated` is now), its `.import/<time>/README.txt` holds the report, and the conversation gets a system message naming the file, the exporting version and the number of notes. Refused outright: not a zip, no project.yaml, an unusable project.yaml, unsafe entries (`..`, absolute paths, symlinks), more than 20,000 files or 1 GB unpacked. Nothing imported is ever run.
+
+**Rule for later development**: a new optional field with a default needs no new format (older exports get the default). Anything else (a renamed or removed field, a changed meaning, a new layout) raises `STORE_FORMAT` and adds a migration; each format keeps a sample export in `tests/fixtures/exports/` (`v1-sample.axiom.zip`: a synthetic project) that must keep importing.
+
+**Archive**: a project is archived when it is unchanged (`updated`) for `projects.archive_after_days` (config, default 30), or archived by hand (Archive on its card: `archived_at` in project.yaml, set without changing `updated`). Archived projects are hidden from the Projects page and the Design Area's picker and listed under Archive (`#/projects/_archive`, always linked from the Projects toolbar). They work fully when opened; any change makes them active again (every change clears `archived_at`; an imported project is active too), and Bring back (on the card in the archive, or on the project page) does so at once. `archived` is computed when listing.
 
 # Initialize a project
 - Set the size

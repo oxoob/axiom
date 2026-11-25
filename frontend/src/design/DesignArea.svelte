@@ -5,7 +5,9 @@
 
   const LAST_KEY = 'axiom.design.last'
 
-  let list = $state<ProjectSummary[] | null>(null)
+  let all = $state<ProjectSummary[] | null>(null)
+  const list = $derived(all?.filter((p) => !p.archived) ?? null) // archived: via the archive
+  const archived = $derived(all?.filter((p) => p.archived).length ?? 0)
   let error = $state<string | null>(null)
   const slug = $derived(route.parts[0] ?? null)
 
@@ -28,7 +30,7 @@
     }
     projects
       .list()
-      .then((l) => (list = l))
+      .then((l) => (all = l))
       .catch((e) => (error = e instanceof Error ? e.message : String(e)))
   })
 </script>
@@ -42,7 +44,7 @@
   {:else if !list}
     <p class="muted">Loading…</p>
   {:else if list.length === 0}
-    <p class="muted">No projects yet.</p>
+    <p class="muted">No {archived ? 'active ' : ''}projects yet.</p>
   {:else}
     <ul class="picker">
       {#each list as p (p.slug)}
@@ -59,6 +61,11 @@
         </li>
       {/each}
     </ul>
+  {/if}
+  {#if archived}
+    <p class="muted small">
+      {archived} archived project{archived === 1 ? '' : 's'}: <a href="#/projects/_archive">browse the archive</a>
+    </p>
   {/if}
 {/if}
 
