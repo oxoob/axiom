@@ -21,6 +21,22 @@ The dev API server uses the simulated plotter. For the Design Area, set the LLM 
 Configuration area (oMLX: server URL `http://127.0.0.1:<port>/v1`, its API key, a default model),
 or try it without a model: `AXIOM_LLM_BACKEND=fake make dev-api`.
 
+### Comparing LLM models
+
+`scripts/bench_models.py` runs representative design turns (cases in `scripts/bench/cases.yaml`)
+against several models and writes a report to `bench-out/<time>/report.html`: success, repairs,
+thinking and total time, reasoning length, keep-intact and layer checks, oMLX memory, and a
+blind A/B sheet to judge the drawings. `--home` is the data folder with the LLM settings.
+
+```bash
+uv run python scripts/bench_models.py --home data/demo --dry-run
+uv run python scripts/bench_models.py --home data/demo --runs 2
+uv run python scripts/bench_models.py --report-only bench-out/<time>
+```
+
+On the Plotter Host: `make ssh-run CMD='uv run python scripts/bench_models.py --runs 2'`
+(it uses `~/axiom-data`).
+
 ## Plotter Host
 
 One-time: copy `deploy.env.example` to `deploy.env` and fill in the Plotter Host's address.

@@ -41,3 +41,6 @@ graphify-out/
 
 # Spike output
 spike-out/
+
+# Model benchmark runs (scripts/bench_models.py)
+/bench-out/

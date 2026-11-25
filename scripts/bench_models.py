@@ -1,0 +1,613 @@
+"""Compare LLM models on the design loop, with representative design turns.
+
+    uv run python scripts/bench_models.py --dry-run        # show the plan, run nothing
+    uv run python scripts/bench_models.py                  # 4-bit vs 8-bit Qwen, 2 runs
+    uv run python scripts/bench_models.py --models A B --runs 3 --cases rose,hilbert
+    uv run python scripts/bench_models.py --report-only bench-out/20261124-1700
+
+The real app runs in this process, on its own data folder (bench-out/<time>/home), with
+the simulated plotter: every turn goes through the same design loop, sandbox, SVG check
+and plot estimate as in the GUI. The LLM connection (server URL, API key) comes from the
+normal configuration ($AXIOM_HOME/config.yaml, or --home); projects there are not touched.
+
+Fairness: every model gets the same sampling settings (--temperature, --top-p, --top-k),
+runs are sequential, models alternate (A B, B A, ...), and each model gets a warm-up request
+that is not counted, so model loading stays out of the timing.
+
+Output in the run folder: results.jsonl (written after every run), results.csv, report.html
+(summary per model and per case, and a blind A/B sheet to judge the drawings), svg/.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+import os
+import random
+import re
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import warnings
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import yaml
+
+from axiom.app import create_app
+from axiom.config import LLMSettings, ModelSettings, load_settings
+from axiom.llm import LLMError, create_client
+from axiom.plotter.simulated import SimulatedBackend
+from axiom.sandbox import resident_bytes, run_generator
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES_FILE = ROOT / "scripts" / "bench" / "cases.yaml"
+DEFAULT_MODELS = ["Qwen3.8-27B-4bit", "Qwen3.8-27B-8bit"]
+POLL_S = 0.25
+NA = "-"  # no value
+GUESS_MINUTES_PER_RUN = 4
+READING_RE = re.compile(r"\bread\b|\bread as\b|interpret|reading|assum|took .{1,40} as", re.I)
+SVG_PATH_RE = re.compile(r'\bd="([^"]+)"')
+
+
+# --- cases ------------------------------------------------------------------------------
+
+
+@dataclass
+class Case:
+    id: str
+    title: str
+    request: str
+    size: dict[str, float]
+    tools: list[dict[str, Any]]
+    start: str | None = None
+    expect_layers: list[int] | None = None
+    keep_intact: bool = False
+    ambiguous: bool = False
+    start_svg: str | None = field(default=None, repr=False)
+
+
+def load_cases(path: Path, only: list[str] | None) -> list[Case]:
+    data = yaml.safe_load(path.read_text())
+    defaults = data.get("defaults", {})
+    cases = []
+    for raw in data["cases"]:
+        merged = {**defaults, **raw}
+        cases.append(
+            Case(
+                id=merged["id"],
+                title=merged.get("title", merged["id"]),
+                request=" ".join(str(merged["request"]).split()),
+                size=merged["size"],
+                tools=merged["tools"],
+                start=merged.get("start"),
+                expect_layers=merged.get("expect_layers"),
+                keep_intact=bool(merged.get("keep_intact")),
+                ambiguous=bool(merged.get("ambiguous")),
+            )
+        )
+    if only:
+        unknown = set(only) - {c.id for c in cases}
+        if unknown:
+            raise SystemExit(f"unknown case(s): {', '.join(sorted(unknown))}")
+        cases = [c for c in cases if c.id in only]
+    return cases
+
+
+def prepare_starts(cases: list[Case]) -> None:
+    """Run each start script once; its SVG becomes iteration #1 in every run of the case."""
+    for case in cases:
+        if not case.start:
+            continue
+        result = run_generator(
+            case.start, case.size["width_mm"], case.size["height_mm"], case.tools
+        )
+        if not result.ok or result.svg is None:
+            raise SystemExit(f"case {case.id}: the start script fails: {result.error}")
+        case.start_svg = result.svg
+
+
+def plan(cases: list[Case], models: list[str], runs: int) -> Iterator[tuple[int, Case, str]]:
+    """Runs in order: models alternate per case and run, so drift hits both equally."""
+    for run in range(1, runs + 1):
+        for index, case in enumerate(cases):
+            order = models if (run + index) % 2 else list(reversed(models))
+            for model in order:
+                yield run, case, model
+
+
+# --- oMLX memory ------------------------------------------------------------------------
+
+
+def llm_server_pids() -> list[int]:
+    try:
+        out = subprocess.run(["pgrep", "-f", "omlx-server"], capture_output=True, text=True)
+    except OSError:
+        return []
+    return [int(p) for p in out.stdout.split()]
+
+
+class MemorySampler(threading.Thread):
+    """Peak resident memory of the local LLM server (oMLX) while a run is going."""
+
+    def __init__(self, pids: list[int]) -> None:
+        super().__init__(daemon=True)
+        self.pids = pids
+        self.peak = 0
+        self.stop_event = threading.Event()
+
+    def run(self) -> None:
+        while not self.stop_event.wait(0.5):
+            total = sum(resident_bytes(pid) or 0 for pid in self.pids)
+            self.peak = max(self.peak, total)
+
+    def stop(self) -> float | None:
+        self.stop_event.set()
+        self.join(2)
+        return round(self.peak / 1e9, 2) if self.peak else None
+
+
+# --- running ----------------------------------------------------------------------------
+
+
+def bench_settings(source: LLMSettings, models: list[str], args: argparse.Namespace) -> dict:
+    sampling = ModelSettings(
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+        extra={"top_p": args.top_p, "top_k": args.top_k},
+    )
+    llm = source.model_dump(mode="json")
+    llm["models"] = {m: sampling.model_dump(mode="json") for m in models}
+    llm["timeout_s"] = max(llm["timeout_s"], args.timeout)
+    return {"plotter": {"backend": "simulated"}, "llm": llm}
+
+
+def warm_up(llm: LLMSettings, model: str) -> float:
+    """Load the model: stream until the first token, then stop. Returns seconds."""
+    started = time.monotonic()
+    client = create_client(llm)
+    stream = client.chat(
+        [{"role": "user", "content": "Reply with OK."}], model, ModelSettings(max_tokens=256)
+    )
+    try:
+        next(iter(stream), None)
+    except Exception as exc:  # a failing warm-up shows up again in the real runs
+        print(f"  warm-up {model}: {exc}")
+    finally:
+        close = getattr(stream, "close", None)
+        if close:
+            close()
+    return round(time.monotonic() - started, 1)
+
+
+def paths(svg: str | None) -> list[str]:
+    return SVG_PATH_RE.findall(svg or "")
+
+
+def run_once(
+    client: TestClient, store: Any, case: Case, model: str, run: int, args: argparse.Namespace
+) -> dict[str, Any]:
+    project = client.post(
+        "/api/projects",
+        json={"title": f"{case.id} r{run} {model}", "size": case.size, "tools": case.tools},
+    ).json()
+    slug = project["slug"]
+    parent: int | str | None = None
+    if case.start_svg is not None:
+        client.post(
+            f"/api/projects/{slug}/iterations",
+            json={"generator": case.start, "svg": case.start_svg, "parent": None},
+        )
+        parent = 1
+
+    sampler = MemorySampler(llm_server_pids())
+    sampler.start()
+    started = time.monotonic()
+    response = client.post(
+        f"/api/projects/{slug}/design",
+        json={"text": case.request, "parent": parent, "model": model},
+    )
+    response.raise_for_status()
+    phases: dict[str, float] = {}
+    last_phase, last_t = "starting", started
+    snapshot: dict[str, Any] = {}
+    timed_out = False
+    while True:
+        snapshot = client.get(f"/api/projects/{slug}/design").json()
+        now = time.monotonic()
+        phase = snapshot.get("phase") or last_phase
+        if phase != last_phase:
+            phases[last_phase] = phases.get(last_phase, 0) + now - last_t
+            last_phase, last_t = phase, now
+        if snapshot["state"] != "running":
+            break
+        if now - started > args.timeout and not timed_out:
+            timed_out = True
+            client.post(f"/api/projects/{slug}/design/cancel")
+        time.sleep(POLL_S)
+    total = time.monotonic() - started
+    phases[last_phase] = phases.get(last_phase, 0) + time.monotonic() - last_t
+    peak_gb = sampler.stop()
+
+    numbers: list[int] = snapshot.get("iterations") or []
+    iterations = [store.iteration(slug, n) for n in numbers]
+    final = iterations[-1] if iterations else None
+    reasoning = sum(
+        len(store.iteration_file(slug, it.number, "reasoning").read_text())
+        for it in iterations
+        if it.has_reasoning
+    )
+    final_svg = None
+    if final is not None and final.has_svg:
+        final_svg = store.iteration_file(slug, final.number, "svg").read_text()
+    robot = [m for m in store.conversation(slug) if m.role == "robot"]
+    reply = robot[-1].text if robot else ""
+
+    result: dict[str, Any] = {
+        "case": case.id,
+        "model": model,
+        "run": run,
+        "state": "timeout" if timed_out else snapshot["state"],
+        "total_s": round(total, 1),
+        "thinking_s": round(phases.get("thinking", 0), 1),
+        "writing_s": round(phases.get("writing", 0), 1),
+        "sandbox_s": round(sum(phases.get(p, 0) for p in ("running", "checking", "estimating")), 1),
+        "attempts": snapshot.get("attempt") or 0,
+        "iterations": len(numbers),
+        "first_try_ok": bool(iterations) and iterations[0].status == "ok",
+        "final_ok": final is not None and final.status == "ok",
+        "made_drawing": bool(iterations),
+        "check_warnings": len(final.check["warnings"]) if final and final.check else None,
+        "reasoning_chars": reasoning,
+        "error": (snapshot.get("error") or (final.error if final else None) or "")[-300:],
+        "reply": reply,
+        "summary": final.summary if final else "",
+        "estimate_s": (final.estimate or {}).get("time_s") if final else None,
+        "points": (final.stats or {}).get("points") if final else None,
+        "llm_server_peak_gb": peak_gb,
+        "slug": slug,
+        "svg": None,
+        "keep_intact": None,
+        "layers_ok": None,
+        "stated_reading": None,
+    }
+    if final_svg is not None:
+        name = f"{case.id}-r{run}-{re.sub(r'[^A-Za-z0-9.-]+', '_', model)}.svg"
+        (args.out / "svg" / name).write_text(final_svg)
+        result["svg"] = f"svg/{name}"
+    if case.keep_intact and case.start_svg is not None:
+        before, after = paths(case.start_svg), set(paths(final_svg))
+        result["keep_intact"] = round(sum(p in after for p in before) / max(1, len(before)), 3)
+    if case.expect_layers and final is not None:
+        used = {int(layer["layer"]) for layer in (final.stats or {}).get("layers", [])}
+        result["layers_ok"] = set(case.expect_layers) <= used
+    if case.ambiguous:
+        result["stated_reading"] = bool(READING_RE.search(reply))
+    return result
+
+
+def run_bench(args: argparse.Namespace) -> None:
+    cases = load_cases(args.cases_file, args.cases)
+    source = load_settings(args.home).llm if args.home else load_settings().llm
+    runs = list(plan(cases, args.models, args.runs))
+    print(f"{len(cases)} cases × {len(args.models)} models × {args.runs} runs = {len(runs)} turns")
+    print(f"models: {', '.join(args.models)}")
+    print(
+        f"sampling: temperature {args.temperature}, top_p {args.top_p}, top_k {args.top_k}, "
+        f"max_tokens {args.max_tokens}; LLM server {source.base_url} ({source.backend})"
+    )
+    print(
+        f"rough duration: ~{len(runs) * GUESS_MINUTES_PER_RUN // 60} h "
+        f"{len(runs) * GUESS_MINUTES_PER_RUN % 60} min at ~{GUESS_MINUTES_PER_RUN} min a turn"
+    )
+    if args.dry_run:
+        for run, case, model in runs:
+            print(f"  r{run} {case.id:12} {model}")
+        return
+
+    try:
+        available = create_client(source).models()
+    except LLMError as exc:
+        raise SystemExit(
+            f"LLM server: {exc} (use --home for the data folder with its settings)"
+        ) from None
+    missing = [m for m in args.models if m not in available]
+    if missing:
+        raise SystemExit(
+            f"not on the LLM server: {', '.join(missing)} (has: {', '.join(available)})"
+        )
+    prepare_starts(cases)
+
+    out: Path = args.out
+    (out / "svg").mkdir(parents=True, exist_ok=True)
+    home = out / "home"
+    home.mkdir(exist_ok=True)
+    config = home / "config.yaml"
+    config.write_text(yaml.safe_dump(bench_settings(source, args.models, args), sort_keys=False))
+    os.chmod(config, 0o600)  # holds the API key
+    meta = {
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "models": args.models,
+        "runs": args.runs,
+        "cases": [{k: v for k, v in vars(c).items() if k != "start_svg"} for c in cases],
+        "sampling": {
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "max_tokens": args.max_tokens,
+        },
+        "host": os.uname().nodename,
+    }
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+
+    with warnings.catch_warnings():  # starlette's notice about httpx versions
+        warnings.simplefilter("ignore")
+        from fastapi.testclient import TestClient
+
+    settings = load_settings(home)
+    app = create_app(settings, backend=SimulatedBackend())
+    client = TestClient(app)
+    store = app.state.projects
+
+    warmed: dict[str, float] = {}
+    results_file = out / "results.jsonl"
+    for number, (run, case, model) in enumerate(runs, start=1):
+        if model not in warmed:
+            print(f"warm-up {model} …", flush=True)
+            warmed[model] = warm_up(settings.llm, model)
+            print(f"  first token after {warmed[model]} s")
+        print(f"[{number}/{len(runs)}] r{run} {case.id} · {model} …", end=" ", flush=True)
+        result = run_once(client, store, case, model, run, args)
+        with results_file.open("a") as handle:
+            handle.write(json.dumps(result) + "\n")
+        status = (
+            "ok"
+            if result["final_ok"]
+            else result["state"]
+            if result["state"] != "done"
+            else "failed"
+        )
+        print(
+            f"{status}, {result['total_s']} s (thinking {result['thinking_s']} s), "
+            f"{result['iterations']} iteration(s), {result['reasoning_chars']} chars reasoning"
+        )
+    meta["finished"] = datetime.now().isoformat(timespec="seconds")
+    meta["warm_up_s"] = warmed
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    write_report(out)
+
+
+# --- report -----------------------------------------------------------------------------
+
+CSV_FIELDS = [
+    "case", "model", "run", "state", "final_ok", "first_try_ok", "attempts", "iterations",
+    "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "keep_intact",
+    "layers_ok", "stated_reading", "check_warnings", "estimate_s", "points",
+    "llm_server_peak_gb", "summary", "reply", "error", "svg",
+]  # fmt: skip
+
+
+def read_results(out: Path) -> list[dict[str, Any]]:
+    lines = (out / "results.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def pct(values: list[Any]) -> str:
+    known = [bool(v) for v in values if v is not None]
+    return f"{100 * sum(known) / len(known):.0f}%" if known else NA
+
+
+def med(values: list[Any]) -> str:
+    known = [v for v in values if isinstance(v, int | float)]
+    return f"{statistics.median(known):.0f}" if known else NA
+
+
+def model_rows(results: list[dict[str, Any]], models: list[str]) -> list[list[str]]:
+    rows = []
+    for model in models:
+        rs = [r for r in results if r["model"] == model]
+        keep = [r["keep_intact"] for r in rs if r["keep_intact"] is not None]
+        peaks = [r["llm_server_peak_gb"] for r in rs if r["llm_server_peak_gb"]]
+        rows.append(
+            [
+                model,
+                str(len(rs)),
+                pct([r["first_try_ok"] for r in rs]),
+                pct([r["final_ok"] for r in rs]),
+                f"{statistics.mean(r['attempts'] for r in rs):.1f}" if rs else NA,
+                med([r["total_s"] for r in rs]),
+                med([r["thinking_s"] for r in rs]),
+                med([r["writing_s"] for r in rs]),
+                med([r["reasoning_chars"] for r in rs]),
+                f"{100 * statistics.mean(keep):.0f}%" if keep else NA,
+                pct([r["stated_reading"] for r in rs]),
+                pct([r["layers_ok"] for r in rs]),
+                f"{max(peaks):.1f}" if peaks else NA,
+            ]
+        )
+    return rows
+
+
+def table(head: list[str], rows: list[list[str]]) -> str:
+    th = "".join(f"<th>{html.escape(h)}</th>" for h in head)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{html.escape(str(c))}</td>" for c in row) + "</tr>" for row in rows
+    )
+    return f"<table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def write_report(out: Path) -> None:
+    results = read_results(out)
+    meta = json.loads((out / "meta.json").read_text())
+    models: list[str] = meta["models"]
+    with (out / "results.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(results)
+
+    summary = table(
+        [
+            "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)",
+            "Total s (median)", "Thinking s", "Writing s", "Reasoning chars",
+            "Kept #1 intact", "Stated reading", "Layers used", "LLM server peak GB",
+        ],
+        model_rows(results, models),
+    )  # fmt: skip
+    case_ids = list(dict.fromkeys(r["case"] for r in results))
+    per_case_rows = []
+    for case_id in case_ids:
+        row = [case_id]
+        for model in models:
+            rs = [r for r in results if r["case"] == case_id and r["model"] == model]
+            row.append(
+                f"{sum(r['final_ok'] for r in rs)}/{len(rs)} ok · "
+                f"{med([r['total_s'] for r in rs])} s · "
+                f"{med([r['reasoning_chars'] for r in rs])} ch"
+            )
+        per_case_rows.append(row)
+    per_case = table(["Case", *models], per_case_rows)
+
+    # Blind sheet: per case and run, the models' drawings as A/B in a random order.
+    rng = random.Random(meta.get("started", "axiom"))
+    cases = {c["id"]: c for c in meta["cases"]}
+    pairs_html, key = [], {}
+    runs = sorted({r["run"] for r in results})
+    for case_id in case_ids:
+        for run in runs:
+            rs = {r["model"]: r for r in results if r["case"] == case_id and r["run"] == run}
+            if len(rs) < 2:
+                continue
+            order = list(rs)
+            rng.shuffle(order)
+            pair = f"{case_id}-r{run}"
+            key[pair] = order
+            cells = []
+            for label, model in zip("AB", order, strict=False):
+                r = rs[model]
+                image = (
+                    f'<img src="{html.escape(r["svg"])}" alt="{label}">'
+                    if r["svg"]
+                    else '<div class="none">no drawing</div>'
+                )
+                cells.append(
+                    f"<figure><figcaption><b>{label}</b></figcaption>{image}"
+                    f'<p class="reply">{html.escape(r["reply"])}</p></figure>'
+                )
+            choices = "".join(
+                f'<label><input type="radio" name="{pair}" value="{v}"> {t}</label>'
+                for v, t in (("A", "A better"), ("=", "equal"), ("B", "B better"))
+            )
+            request = html.escape(cases.get(case_id, {}).get("request", ""))
+            pairs_html.append(
+                f'<section class="pair"><h3>{html.escape(case_id)} · run {run}</h3>'
+                f'<p class="request">{request}</p><div class="images">{"".join(cells)}</div>'
+                f'<div class="choices">{choices}</div></section>'
+            )
+
+    started = html.escape(str(meta.get("started", "")))
+    host = html.escape(str(meta.get("host", "")))
+    warm = html.escape(json.dumps(meta.get("warm_up_s", {})))
+    sampling = html.escape(json.dumps(meta.get("sampling", {})))
+    page = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>axiom model benchmark</title>
+<style>
+body {{ font-family: system-ui, sans-serif; margin: 1.5rem; max-width: 80rem; color: #1d1c1a; }}
+table {{ border-collapse: collapse; margin: 0.5rem 0 1.5rem; font-size: 0.9rem; }}
+th, td {{ border: 1px solid #ddd; padding: 0.3rem 0.6rem; text-align: left; }}
+th {{ background: #f4f1ea; }}
+.pair {{ border-top: 1px solid #ddd; padding: 0.75rem 0; }}
+.images {{ display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }}
+figure {{ margin: 0; }}
+img, .none {{ width: 100%; aspect-ratio: 1; object-fit: contain; background: #fff;
+  border: 1px solid #ccc; display: flex; align-items: center; justify-content: center; }}
+.request, .reply {{ font-size: 0.9rem; color: #555; }}
+.choices {{ display: flex; gap: 1.5rem; margin-top: 0.5rem; }}
+#tally {{ font-weight: 600; }}
+</style></head><body>
+<h1>Model benchmark</h1>
+<p>Started {started} on {host} · {len(results)} turns · sampling {sampling} ·
+warm-up (first token, s): {warm}</p>
+<h2>Per model</h2>{summary}
+<p><small>OK = the final iteration runs and passes the plotter check. Attempts include automatic
+repairs. Times are medians. "Kept #1 intact" = share of iteration #1's paths still present
+(follow-up cases). "Stated reading" = the reply names the reading it chose (ambiguous case).
+"Layers used" = all expected layers drawn. LLM server peak = resident memory of oMLX (includes
+every model it has loaded).</small></p>
+<h2>Per case</h2>{per_case}
+<h2>Blind comparison</h2>
+<p>Judge each pair on how well the drawing matches the request, then reveal which model
+was which. The choices are not saved.</p>
+{"".join(pairs_html) or "<p>Needs at least two models.</p>"}
+<p><button id="reveal">Reveal and count</button> <span id="tally"></span></p>
+<script>
+const key = {json.dumps(key)};
+document.getElementById('reveal').onclick = () => {{
+  const wins = {{}}; let equal = 0, open = 0;
+  for (const [pair, order] of Object.entries(key)) {{
+    const choice = document.querySelector(`input[name="${{pair}}"]:checked`);
+    const section = document.querySelector(`input[name="${{pair}}"]`).closest('section');
+    section.querySelectorAll('figcaption b')
+      .forEach((b, i) => (b.textContent = `${{'AB'[i]}}: ${{order[i]}}`));
+    if (!choice) {{ open++; continue; }}
+    if (choice.value === '=') {{ equal++; continue; }}
+    const model = order[choice.value === 'A' ? 0 : 1];
+    wins[model] = (wins[model] || 0) + 1;
+  }}
+  document.getElementById('tally').textContent = Object.entries(wins)
+    .map(([m, n]) => `${{m}}: ${{n}}`).join(' · ') + ` · equal: ${{equal}} · not judged: ${{open}}`;
+}};
+</script>
+</body></html>
+"""
+    (out / "report.html").write_text(page)
+    print(f"report: {out / 'report.html'}")
+
+
+# --- main -------------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
+    parser.add_argument("--runs", type=int, default=2, help="runs per case and model")
+    parser.add_argument("--cases", type=lambda s: s.split(","), help="comma-separated case ids")
+    parser.add_argument("--cases-file", type=Path, default=CASES_FILE)
+    parser.add_argument("--home", type=Path, help="axiom data folder with the LLM settings")
+    parser.add_argument("--out", type=Path, help="run folder (default bench-out/<time>)")
+    parser.add_argument("--timeout", type=float, default=1200, help="seconds per turn")
+    parser.add_argument("--temperature", type=float, default=0.6)
+    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--top-k", type=int, default=20)
+    parser.add_argument("--max-tokens", type=int, default=16_000)
+    parser.add_argument("--dry-run", action="store_true", help="show the plan only")
+    parser.add_argument("--report-only", type=Path, metavar="DIR", help="rebuild a report")
+    args = parser.parse_args(argv)
+    if args.report_only:
+        write_report(args.report_only)
+        return
+    if len(set(args.models)) != len(args.models):
+        parser.error("--models: each model once")
+    args.out = args.out or ROOT / "bench-out" / datetime.now().strftime("%Y%m%d-%H%M")
+    if not args.dry_run and args.out.exists() and any(args.out.iterdir()):
+        parser.error(f"{args.out} is not empty")
+    try:
+        run_bench(args)
+    except KeyboardInterrupt:
+        print("\nstopped; results so far are in", args.out / "results.jsonl")
+        if (args.out / "results.jsonl").exists():
+            write_report(args.out)
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()

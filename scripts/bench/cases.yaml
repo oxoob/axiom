@@ -1,0 +1,97 @@
+# Benchmark cases for scripts/bench_models.py: one design turn each, representative of
+# real use. Every case runs in a fresh project; a case with `start` first gets that script
+# as iteration #1, and the request builds on it.
+#
+# Fields:
+#   id, title          short name, description
+#   size               page in mm; tools: one per layer (as in a project)
+#   request            what The Artist says
+#   start              optional generator script for iteration #1
+#   expect_layers      optional: layers the drawing should use
+#   keep_intact        true: everything iteration #1 drew must still be there
+#   ambiguous          true: the reply should state the reading it chose
+
+defaults:
+  size: {width_mm: 200, height_mm: 200}
+  tools:
+    - {layer: 1, kind: pen, name: Micron 0.3, width_mm: 0.3, color: "#111111"}
+
+cases:
+  - id: rose
+    title: Simple fresh start (baseline)
+    request: A rose curve with 7 petals, as large as fits with a 15 mm margin.
+
+  - id: phyllotaxis
+    title: Mathematical construction
+    request: >-
+      Phyllotaxis: 600 small circles placed with the golden angle, spiralling out from the
+      centre; the circles grow with their distance from the centre.
+
+  - id: hatching
+    title: Tone through hatching, with a hole
+    request: >-
+      Three overlapping circles in a triangle. Fill each circle with hatching at its own
+      angle, so overlaps look darker. Leave a round hole in the middle where all three overlap.
+
+  - id: two-layers
+    title: Layer discipline
+    size: {width_mm: 200, height_mm: 200}
+    tools:
+      - {layer: 1, kind: pen, name: black, width_mm: 0.3, color: "#111111"}
+      - {layer: 2, kind: pen, name: red, width_mm: 0.5, color: "#c0392b"}
+    request: >-
+      A 6 by 6 grid of squares in black. In red, one continuous zigzag line that crosses the
+      whole grid diagonally.
+    expect_layers: [1, 2]
+
+  - id: keep-intact
+    title: Follow-up that must keep iteration 1
+    tools:
+      - {layer: 1, kind: pen, name: Edding 500, width_mm: 0.5, color: "#000000"}
+    start: &blocks |
+      from axiom.draw import *
+      import random
+
+      NOMINAL_SIZE_MM = 30.0
+      MIN_FRACTION = 0.80
+      MAX_FRACTION = 1.10
+      PITCH_MM = 36.0
+      GRID_N = 5
+      RANDOM_SEED = 12
+
+
+      def generate(d):
+          random.seed(RANDOM_SEED)
+
+          cx, cy = d.center
+          layer = d.layer(1, name="blocks")
+
+          start = cx - (GRID_N - 1) / 2 * PITCH_MM
+
+          for i in range(GRID_N):
+              for j in range(GRID_N):
+                  x = start + i * PITCH_MM
+                  y = start + j * PITCH_MM
+
+                  size = random.uniform(MIN_FRACTION, MAX_FRACTION) * NOMINAL_SIZE_MM
+
+                  layer.rect(x - size / 2, y - size / 2, size, size)
+    request: Inside each square, draw a square of 60% of its size, rotated a random angle.
+    keep_intact: true
+
+  - id: ambiguous
+    title: Ambiguous, conflicting request (keep iteration 1)
+    tools:
+      - {layer: 1, kind: pen, name: Edding 500, width_mm: 0.5, color: "#000000"}
+    start: *blocks
+    request: >-
+      Draw a slightly smaller (10%) square inside each square, where the center is off-set
+      max 10% from the square in any direction. Keep the squares inside each other.
+    keep_intact: true
+    ambiguous: true
+
+  - id: hilbert
+    title: Recursion (bug-prone)
+    request: >-
+      A Hilbert curve of order 5 filling a 160 mm square in the centre of the page, drawn as
+      one continuous line.
