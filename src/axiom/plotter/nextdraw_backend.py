@@ -7,6 +7,7 @@ Library-internal access (live progress via `plot_status.stats`) is confined to
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 
@@ -50,6 +51,16 @@ def _apply(nd: NextDraw, options: PlotOptions) -> None:
             setattr(nd.options, name, value)
 
 
+# A layer pause ("!" before the layer name) for a tool change.
+_LAYER_PAUSE_RE = re.compile(r"""(inkscape:label\s*=\s*["'])\s*!""")
+
+
+def without_layer_pauses(svg: str) -> str:
+    """The SVG without its layer pauses: the library's offline estimate stops at the first
+    one, so it would count only the layers before the first tool change."""
+    return _LAYER_PAUSE_RE.sub(r"\1", svg)
+
+
 def _live_travel_mm(nd: NextDraw) -> float | None:
     try:
         stats = nd.plot_status.stats
@@ -69,7 +80,7 @@ class NextDrawBackend:
 
     def estimate(self, svg: str, options: PlotOptions) -> Estimate:
         nd = _new_nextdraw()
-        nd.plot_setup(svg)
+        nd.plot_setup(without_layer_pauses(svg))
         _apply(nd, options)
         nd.options.preview = True
         nd.options.rendering = False

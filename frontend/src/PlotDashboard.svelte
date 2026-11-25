@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import {
     api,
+    projects,
     describePenSettings,
     formatDuration,
     formatLength,
@@ -9,6 +11,8 @@
     type Machine,
     type ManualCommand,
     type PlotterSnapshot,
+    type Position,
+    type SpecialArea,
   } from './api'
   import { handoff } from './handoff.svelte'
 
@@ -28,13 +32,36 @@
   let busy = $state(false)
   let notice = $state<{ kind: 'ok' | 'error'; text: string } | null>(null)
   let jogStep = $state(10)
+  let areas = $state<SpecialArea[]>([]) // the artwork's project's special areas
 
   const plotState = $derived(snapshot?.state ?? 'idle')
   const job = $derived(snapshot?.job ?? null)
   const plotting = $derived(plotState === 'plotting' || plotState === 'pausing')
   const canStart = $derived(
-    !!artwork && !!checked?.check.ok && !busy && (plotState === 'idle' || plotState === 'error'),
+    !!artwork &&
+      !!checked?.check.ok &&
+      (!checked.reload || checked.reload.ok) &&
+      !busy &&
+      (plotState === 'idle' || plotState === 'error'),
   )
+  const position = $derived(snapshot?.position ?? null)
+
+  function xy(p: Position): string {
+    return `${p.x_mm.toFixed(1)}, ${p.y_mm.toFixed(1)} mm`
+  }
+
+  // A reload plot needs the plot origin at home: check again when jogging moves it.
+  let lastOrigin = 'unset'
+  $effect(() => {
+    const origin = snapshot?.origin
+    const key = origin ? `${origin.x_mm},${origin.y_mm}` : 'unknown'
+    untrack(() => {
+      if (key === lastOrigin) return
+      const first = lastOrigin === 'unset'
+      lastOrigin = key
+      if (!first && artwork && checked && !checking) refreshCheck()
+    })
+  })
   const progressPct = $derived(job?.progress != null ? Math.round(job.progress * 1000) / 10 : null)
 
   $effect(() => {
@@ -61,6 +88,8 @@
     artwork = { name, svg, url, project }
     checked = null
     notice = null
+    areas = []
+    if (project) loadAreas(project)
     checking = true
     try {
       checked = await api.check(svg, name, project)
@@ -69,6 +98,47 @@
     } finally {
       checking = false
     }
+  }
+
+  async function loadAreas(slug: string) {
+    try {
+      areas = (await projects.get(slug)).special_areas
+    } catch {
+      areas = []
+    }
+  }
+
+  /** Check the artwork again (positions or the plot origin changed), keeping the old result meanwhile. */
+  async function refreshCheck() {
+    if (!artwork) return
+    const { svg, name, project } = artwork
+    try {
+      checked = await api.check(svg, name, project)
+    } catch (e) {
+      notice = { kind: 'error', text: `Check failed: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  function areaAction(label: string, area: SpecialArea, call: (project: string, area: string) => Promise<unknown>) {
+    const project = artwork?.project
+    if (!project) return
+    act(label, async () => {
+      const result = await call(project, area.name)
+      if (result && typeof result === 'object' && 'special_areas' in result) {
+        areas = (result as { special_areas: SpecialArea[] }).special_areas
+        notice = { kind: 'ok', text: `${area.name}: position set` }
+        await refreshCheck()
+      } else if (result && typeof result === 'object' && 'plotter' in result) {
+        const r = result as { code: number; message: string; plotter: PlotterSnapshot }
+        snapshot = r.plotter
+        notice = { kind: r.code === 0 ? 'ok' : 'error', text: `${label} ${area.name}: ${r.message}` }
+      }
+    })
+  }
+
+  function teach(area: SpecialArea) {
+    if (area.x_mm != null && !confirm(`Replace the position of ${area.name} (${area.x_mm}, ${area.y_mm} mm)?`)) return
+    areaAction('Set position of', area, api.teachArea)
   }
 
   async function chooseFile(event: Event) {
@@ -148,6 +218,22 @@
           <dt>Total travel</dt>
           <dd>{formatLength(checked.estimate.total_mm)}</dd>
         {/if}
+        {#if checked.reload}
+          <dt>Paint reloading</dt>
+          <dd>
+            {checked.reload.ok ? `${checked.reload.dips} dips` : 'not possible yet'}
+            {#if checked.reload.layers.length}
+              <ul class="reload">
+                {#each checked.reload.layers as layer}
+                  <li>
+                    Layer {layer.layer} ({layer.tool}): {layer.dips} dips from {layer.area ?? '–'},
+                    {formatLength(layer.capacity_mm)} each{layer.rinsed ? ', rinsed first' : ''}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </dd>
+        {/if}
         <dt>Plot settings</dt>
         <dd>
           {describePenSettings(checked.settings)}
@@ -160,6 +246,12 @@
         <p class="msg error">{error}</p>
       {/each}
       {#each checked.check.warnings as warning}
+        <p class="msg warning">{warning}</p>
+      {/each}
+      {#each checked.reload?.problems ?? [] as problem}
+        <p class="msg error">{problem}</p>
+      {/each}
+      {#each checked.reload?.warnings ?? [] as warning}
         <p class="msg warning">{warning}</p>
       {/each}
     {/if}
@@ -201,6 +293,10 @@
         <dd>{formatDuration(job.remaining_s)}</dd>
         <dt>Settings</dt>
         <dd>{describePenSettings(job.settings)}</dd>
+        {#if job.dips != null}
+          <dt>Paint dips</dt>
+          <dd>{job.dips}</dd>
+        {/if}
         {#if job.resume_position_mm != null && plotState === 'paused'}
           <dt>Resumes at</dt>
           <dd>{formatLength(job.resume_position_mm)} of drawing</dd>
@@ -240,6 +336,17 @@
     {#if artwork?.project && checked}
       <p class="muted small">Pen up and down use the project's pen heights: {describePenSettings(checked.settings)}.</p>
     {/if}
+    <p class="small">
+      Position:
+      {#if position}
+        <strong>{xy(position)}</strong> <span class="muted">from home</span>
+      {:else}
+        <span class="muted">unknown — Go home to find it</span>
+      {/if}
+      {#if snapshot?.origin && (snapshot.origin.x_mm !== 0 || snapshot.origin.y_mm !== 0)}
+        <br /><span class="muted">The next plot starts at {xy(snapshot.origin)} (moved by jogging).</span>
+      {/if}
+    </p>
     <fieldset disabled={plotting || busy}>
       <div class="buttons">
         <button onclick={() => manual('raise_pen')}>Pen up</button>
@@ -269,6 +376,39 @@
     </fieldset>
     {#if plotting}<p class="muted small">Disabled while plotting.</p>{/if}
   </section>
+
+  {#if artwork?.project && areas.length}
+    <section class="card areas">
+      <h3>Special areas</h3>
+      <p class="muted small">
+        To teach a position: Go home, jog the brush over the area, then Set here. Dip lowers the pen to the
+        area's dip depth; Pen up raises it again.
+        <a href="#/projects/{artwork.project}/edit">Edit areas</a>
+      </p>
+      <fieldset disabled={plotting || busy}>
+        <ul class="plain">
+          {#each areas as area (area.name)}
+            <li>
+              <div>
+                <strong>{area.name}</strong> <span class="muted small">{area.kind}</span><br />
+                <span class="small {area.x_mm == null ? 'muted' : ''}">
+                  {area.x_mm != null && area.y_mm != null ? xy(area as Position) : 'not taught'}
+                  {area.dip_depth != null ? ` · depth ${area.dip_depth} %` : ''}
+                </span>
+              </div>
+              <div class="buttons">
+                <button onclick={() => teach(area)} disabled={!position}
+                  title={position ? `Store ${xy(position)}` : 'Go home first'}>Set here</button>
+                <button onclick={() => areaAction('Go to', area, api.gotoArea)}
+                  disabled={!position || area.x_mm == null || area.y_mm == null}>Go to</button>
+                <button onclick={() => areaAction('Dip at', area, api.dipArea)}>Dip</button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </fieldset>
+    </section>
+  {/if}
 
   {#if notice}
     <p class="msg {notice.kind} notice" role="status">{notice.text}</p>
@@ -373,5 +513,31 @@
 
   .notice {
     grid-column: 1 / -1;
+  }
+
+  .reload {
+    margin: 0.25rem 0 0;
+    padding-left: 1.1rem;
+    font-size: 0.9rem;
+  }
+
+  .areas ul {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+  }
+
+  .areas li {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.4rem 0;
+    border-bottom: 1px dashed var(--line);
+  }
+
+  .areas .buttons {
+    margin: 0;
   }
 </style>

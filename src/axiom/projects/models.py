@@ -36,6 +36,8 @@ class Tool(_Model):
     color: str = "#000000"
     # Drawing distance per dip, for paint/ink tools that are reloaded from a special area.
     capacity_mm: float | None = Field(default=None, gt=0)
+    # The paint area (by name) it reloads from; None: the project's only paint area.
+    paint_area: str | None = Field(default=None, min_length=1, max_length=60)
 
     @field_validator("color")
     @classmethod
@@ -46,13 +48,25 @@ class Tool(_Model):
 
 
 class SpecialArea(_Model):
-    """A place the tool returns to: paint well, water, rag. Position is taught later."""
+    """A place the tool returns to: paint well, water, rag.
+
+    The position is in mm from the plotter's home, x along its long side (taught by jogging
+    the plotter there); the same frame as the artwork, whose top-left corner is at home."""
 
     name: str = Field(min_length=1, max_length=60)
     kind: Literal["paint", "water", "rag", "other"] = "paint"
-    x_mm: float | None = None
-    y_mm: float | None = None
+    x_mm: float | None = Field(default=None, ge=-1000, le=2000)
+    y_mm: float | None = Field(default=None, ge=-1000, le=2000)
     dip_depth: int | None = Field(default=None, ge=0, le=100)  # pen-down height when dipping
+
+
+def _unique_names(areas: list[SpecialArea] | None) -> list[SpecialArea] | None:
+    """Tools name their paint area, so area names are unique in a project."""
+    names = [area.name for area in areas or []]
+    duplicates = sorted({name for name in names if names.count(name) > 1})
+    if duplicates:
+        raise ValueError(f"special area names must be unique: {', '.join(duplicates)}")
+    return areas
 
 
 class ProjectCreate(_Model):
@@ -63,6 +77,8 @@ class ProjectCreate(_Model):
     special_areas: list[SpecialArea] = Field(default_factory=list, max_length=50)
     notes: str = Field(default="", max_length=10_000)
 
+    _areas = field_validator("special_areas")(_unique_names)
+
 
 class ProjectUpdate(_Model):
     title: str | None = Field(default=None, min_length=1, max_length=120)
@@ -71,6 +87,8 @@ class ProjectUpdate(_Model):
     tools: list[Tool] | None = Field(default=None, min_length=1, max_length=50)
     special_areas: list[SpecialArea] | None = Field(default=None, max_length=50)
     notes: str | None = Field(default=None, max_length=10_000)
+
+    _areas = field_validator("special_areas")(_unique_names)
 
 
 class Project(ProjectCreate):

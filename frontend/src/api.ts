@@ -35,6 +35,32 @@ export interface CheckResponse {
   machine: Machine
   /** Pen and plot settings in effect (a project's, over the machine's); empty: defaults. */
   settings: PenSettings
+  /** The reload plan, for a project whose tools have a capacity; null: an ordinary plot. */
+  reload: ReloadPlan | null
+}
+
+export interface ReloadLayer {
+  layer: number
+  tool: string
+  capacity_mm: number
+  area: string | null
+  drawn_mm: number
+  dips: number
+  rinsed: boolean
+}
+
+export interface ReloadPlan {
+  ok: boolean
+  dips: number
+  layers: ReloadLayer[]
+  /** Block the plot (e.g. an area without a position, the carriage not homed). */
+  problems: string[]
+  warnings: string[]
+}
+
+export interface Position {
+  x_mm: number
+  y_mm: number
 }
 
 export type PenSettings = Partial<Record<keyof PlotSettings, number>>
@@ -68,6 +94,8 @@ export interface JobInfo {
   resume_position_mm: number | null
   project: string | null
   settings: PenSettings
+  /** Paint dips of a reload plot; null: an ordinary plot. */
+  dips: number | null
 }
 
 export interface LastJob {
@@ -84,6 +112,10 @@ export interface PlotterSnapshot {
   error: string | null
   job: JobInfo | null
   last_job: LastJob | null
+  /** The carriage, in mm from home, when known (after Go home and jogging). */
+  position: Position | null
+  /** Where the next plot starts, in mm from home (jogging moves it); null: unknown. */
+  origin: Position | null
 }
 
 export type ManualCommand =
@@ -128,6 +160,9 @@ function detailMessage(detail: unknown, fallback: string): string {
     const check = (detail as { check: SvgCheck }).check
     return check.errors.join('; ')
   }
+  if (detail && typeof detail === 'object' && 'reload' in detail) {
+    return (detail as { reload: ReloadPlan }).reload.problems.join('; ')
+  }
   return fallback
 }
 
@@ -158,6 +193,15 @@ export const api = {
   cancel: () => request<PlotterSnapshot>('POST', '/api/plot/cancel'),
   manual: (command: ManualCommand, distance_mm?: number, project?: string) =>
     request<ManualResponse>('POST', '/api/plotter/manual', { command, distance_mm, project }),
+  /** Store the carriage position as the special area's position. */
+  teachArea: (project: string, area: string) =>
+    request<{ special_areas: SpecialArea[] }>('POST', '/api/plotter/areas/teach', { project, area }),
+  /** Raise the pen and move to the special area. */
+  gotoArea: (project: string, area: string) =>
+    request<ManualResponse>('POST', '/api/plotter/areas/goto', { project, area }),
+  /** Lower the pen to the area's dip depth. */
+  dipArea: (project: string, area: string) =>
+    request<ManualResponse>('POST', '/api/plotter/areas/dip', { project, area }),
 }
 
 // --- Projects ---------------------------------------------------------------------------
@@ -174,6 +218,8 @@ export interface Tool {
   width_mm: number
   color: string
   capacity_mm: number | null
+  /** The paint area (by name) it reloads from; null: the project's only paint area. */
+  paint_area: string | null
 }
 
 export type SpecialAreaKind = 'paint' | 'water' | 'rag' | 'other'

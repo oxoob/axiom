@@ -26,7 +26,7 @@
   const AREA_KINDS: SpecialAreaKind[] = ['paint', 'water', 'rag', 'other']
 
   function newTool(layer: number): Tool {
-    return { layer, kind: 'pen', name: '', width_mm: 0.5, color: '#000000', capacity_mm: null }
+    return { layer, kind: 'pen', name: '', width_mm: 0.5, color: '#000000', capacity_mm: null, paint_area: null }
   }
 
   let form = $state<ProjectInput>({
@@ -45,6 +45,7 @@
   let error = $state<string | null>(null)
 
   const editing = $derived(slug !== null)
+  const paintAreas = $derived(form.special_areas.filter((a) => a.kind === 'paint' && a.name.trim()).map((a) => a.name.trim()))
   const fits = $derived.by(() => {
     if (!machine) return true
     const { width_mm: w, height_mm: h } = form.size
@@ -130,8 +131,15 @@
       ...form,
       title: form.title.trim(),
       surface: form.surface.trim() || 'paper',
-      tools: form.tools.map((t) => ({ ...t, kind: t.kind.trim() || 'pen', capacity_mm: num(t.capacity_mm) })),
-      special_areas: form.special_areas.filter((a) => a.name.trim()).map((a) => ({ ...a, name: a.name.trim() })),
+      tools: form.tools.map((t) => ({
+        ...t,
+        kind: t.kind.trim() || 'pen',
+        capacity_mm: num(t.capacity_mm),
+        paint_area: t.paint_area || null,
+      })),
+      special_areas: form.special_areas
+        .filter((a) => a.name.trim())
+        .map((a) => ({ ...a, name: a.name.trim(), x_mm: num(a.x_mm), y_mm: num(a.y_mm), dip_depth: num(a.dip_depth) })),
     }
   }
 
@@ -249,6 +257,18 @@
             <input type="number" min="1" step="1" bind:value={tool.capacity_mm} placeholder="–"
               title="Drawing distance per dip, for paint or ink that is reloaded" />
           </label>
+          {#if tool.capacity_mm}
+            <label class="field">
+              <span>Paint well</span>
+              <select bind:value={tool.paint_area} title="The paint area this tool reloads from">
+                <option value={null}>{paintAreas.length === 1 ? `${paintAreas[0]} (the only one)` : '– choose –'}</option>
+                {#each paintAreas as name}<option value={name}>{name}</option>{/each}
+                {#if tool.paint_area && !paintAreas.includes(tool.paint_area)}
+                  <option value={tool.paint_area}>{tool.paint_area} (missing)</option>
+                {/if}
+              </select>
+            </label>
+          {/if}
           <button type="button" class="remove" onclick={() => removeTool(i)} disabled={form.tools.length === 1}
             title="Remove tool">✕</button>
         </div>
@@ -257,7 +277,7 @@
     </section>
 
     <section class="card">
-      <h3>Special areas <span class="muted small">paint wells, water, rag; positions are taught on the machine</span></h3>
+      <h3>Special areas <span class="muted small">paint wells, water, rag; teach positions on the Plot Dashboard</span></h3>
       {#if form.special_areas.length === 0}
         <p class="muted small">None. Add them for paint or ink that the tool has to reload.</p>
       {/if}
@@ -272,6 +292,21 @@
             <select bind:value={area.kind}>
               {#each AREA_KINDS as kind}<option value={kind}>{kind}</option>{/each}
             </select>
+          </label>
+          <label class="field narrow">
+            <span>X (mm)</span>
+            <input type="number" step="0.1" bind:value={area.x_mm} placeholder="not taught"
+              title="mm from home along the long side" />
+          </label>
+          <label class="field narrow">
+            <span>Y (mm)</span>
+            <input type="number" step="0.1" bind:value={area.y_mm} placeholder="not taught"
+              title="mm from home along the short side" />
+          </label>
+          <label class="field narrow">
+            <span>Dip depth (%)</span>
+            <input type="number" min="0" max="100" step="1" bind:value={area.dip_depth} placeholder="pen down"
+              title="Pen-down height when dipping here (0–100, lower is deeper); empty: the plot's pen-down height" />
           </label>
           <button type="button" class="remove" onclick={() => removeArea(i)} title="Remove area">✕</button>
         </div>

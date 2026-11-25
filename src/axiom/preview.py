@@ -3,7 +3,9 @@
 Strokes get the real tool width and colour, on a texture for the project's surface, with a
 look per tool kind (pen, marker, pencil, chalk, brush pen, brush): translucent media darken
 where strokes overlap, pencil and chalk catch the surface grain, brushes have soft edges and
-their paint fades over each capacity length (mm drawn per dip) and is fresh after a dip.
+their paint fades as it is used and is fresh after a dip. Dips fall where the reload plan
+(`axiom.reload.stretches`) puts them: at path ends, every capacity length (mm drawn per dip)
+at most; in document order (a plot reordered by the project's setting may dip elsewhere).
 Deterministic: the same SVG, page, surface and tools always give the same PNG.
 
 The SVG is read as the plotter reads it: every drawable element is a stroke, whatever its
@@ -31,12 +33,13 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 
 from axiom.projects.models import Project, Tool
 from axiom.projects.store import ProjectNotFound
+from axiom.reload import path_length, stretches
 from axiom.svg_check import _PARSER, UNIT_MM, parse_length
 
 if TYPE_CHECKING:
     from axiom.projects.store import ProjectStore
 
-RENDERER_VERSION = 1
+RENDERER_VERSION = 2  # 2: dips at path ends, as the reload plan
 LONG_SIDE_PX = 1600  # the preview's long side
 SUPERSAMPLE = 3  # strokes are drawn at 3× and scaled down: anti-aliasing
 FLATTEN_MM = 0.25  # curve segments in path data
@@ -455,14 +458,14 @@ def _pieces(
 ) -> Iterator[tuple[list[Point], float]]:
     """Split a stroke where its paint fades: (points, coverage factor) pieces.
 
-    `drawn` is the distance the tool has drawn before this stroke (in plot order)."""
+    `drawn` is the distance the tool has drawn since its last dip (at most the capacity)."""
     if not (medium.fades and capacity):
         yield points, 1.0
         return
     step = max(1.0, capacity / 48)
 
     def factor(distance: float) -> float:
-        phase = ((distance + 1e-6) % capacity) / capacity  # 1e-6: a dip lands on its piece
+        phase = min(1.0, distance / capacity)
         return 1 - (1 - medium.faded) * phase**0.8
 
     piece = [points[0]]
@@ -484,8 +487,17 @@ def _pieces(
         yield piece, factor(piece_start)
 
 
-def path_length(points: list[Point]) -> float:
-    return sum(math.dist(a, b) for a, b in pairwise(points))
+def _layer_pieces(layer: _Layer) -> list[list[tuple[list[Point], float]]]:
+    """Each stroke's pieces with their coverage, the paint fresh after every dip."""
+    if not (layer.medium.fades and layer.capacity):
+        return [[(points, 1.0)] for points in layer.strokes]
+    per_stroke: list[list[tuple[list[Point], float]]] = [[] for _ in layer.strokes]
+    for stretch in stretches(layer.strokes, layer.capacity):
+        drawn = 0.0
+        for index, points in stretch:
+            per_stroke[index].extend(_pieces(points, drawn, layer.capacity, layer.medium))
+            drawn += path_length(points)
+    return per_stroke
 
 
 def _draw_piece(
@@ -607,10 +619,7 @@ def render_preview(svg: str, project: Project, long_side_px: int = LONG_SIDE_PX)
             pad = layer.width_mm * scale * (1 + 3 * layer.medium.soft) + 2
             pieces: list[tuple[list[Point], float]] = []
             per_stroke: list[list[tuple[list[Point], float]]] = []
-            drawn = 0.0
-            for points in layer.strokes:
-                parts = list(_pieces(points, drawn, layer.capacity, layer.medium))
-                drawn += path_length(points)
+            for parts in _layer_pieces(layer):
                 pieces.extend(parts)
                 per_stroke.append(parts)
             boxes = [_box(points, pad, scale, size) for points in layer.strokes]

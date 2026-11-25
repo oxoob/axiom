@@ -263,7 +263,9 @@
             <li>
               <span class="swatch" style="background: {tool.color}"></span>
               Layer {tool.layer}: {tool.kind}{tool.name ? ` — ${tool.name}` : ''}, {tool.width_mm} mm
-              {#if tool.capacity_mm}<span class="muted small">· {tool.capacity_mm} mm per dip</span>{/if}
+              {#if tool.capacity_mm}
+                <span class="muted small">· {tool.capacity_mm} mm per dip{tool.paint_area ? ` from ${tool.paint_area}` : ''}</span>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -272,7 +274,12 @@
           <ul class="plain">
             {#each project.special_areas as area}
               <li>
-                {area.name} <span class="muted small">({area.kind}{area.x_mm == null ? ', position not taught' : ''})</span>
+                {area.name}
+                <span class="muted small">
+                  ({area.kind}{area.x_mm == null || area.y_mm == null
+                    ? ', position not taught'
+                    : ` at ${area.x_mm}, ${area.y_mm} mm`}{area.dip_depth != null ? `, dip depth ${area.dip_depth} %` : ''})
+                </span>
               </li>
             {/each}
           </ul>

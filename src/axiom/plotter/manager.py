@@ -9,6 +9,13 @@ States:
 Progress is the travelled distance (pen-up + pen-down) against the estimate. Because a
 resumed plot's counter restarts at 0 before jumping to the pause point, the manager reports
 the maximum travel seen for the job, so progress never goes backwards.
+
+Position: the manager follows where the carriage is, in mm from home, as far as it can know
+(None: unknown). Walking home makes it (0, 0); each walk adds to it. The NextDraw library
+also moves the plot origin with every walk (a later plot starts where the walk ended), so
+the manager follows that origin too: a plot that ends normally returns to it. A paused or
+failed plot leaves the carriage somewhere unknown, and turning the motors off lets it be
+pushed by hand, so both forget the position (turning them off forgets the origin too).
 """
 
 from __future__ import annotations
@@ -34,6 +41,17 @@ from axiom.plotter.base import (
 logger = logging.getLogger(__name__)
 
 
+_MOVES = (ManualCommand.WALK_HOME, ManualCommand.WALK_X, ManualCommand.WALK_Y)
+
+
+def _moved(xy: tuple[float, float] | None, dx: float, dy: float) -> tuple[float, float] | None:
+    return None if xy is None else (xy[0] + dx, xy[1] + dy)
+
+
+def _xy(xy: tuple[float, float] | None) -> dict[str, float] | None:
+    return None if xy is None else {"x_mm": round(xy[0], 2), "y_mm": round(xy[1], 2)}
+
+
 class PlotState(enum.StrEnum):
     IDLE = "idle"
     PLOTTING = "plotting"
@@ -53,6 +71,7 @@ class PlotJob:
     svg: str
     options: PlotOptions
     project: str | None = None  # the project whose plot settings the options carry
+    dips: int | None = None  # paint dips of a reload plot (None: an ordinary plot)
     estimate: Estimate | None = None
     runs: int = 0
     plot_time_s: float = 0.0  # time spent plotting in finished runs
@@ -93,6 +112,7 @@ class PlotJob:
             "resume_position_mm": self.resume_position_mm,
             "project": self.project,
             "settings": self.options.pen_settings(),
+            "dips": self.dips,
         }
 
 
@@ -109,6 +129,8 @@ class PlotManager:
         self._last_job: PlotJob | None = None
         self._error: str | None = None
         self._worker: threading.Thread | None = None
+        self._position: tuple[float, float] | None = None  # the carriage, mm from home
+        self._origin: tuple[float, float] | None = None  # where a plot starts, mm from home
 
     # --- queries ------------------------------------------------------------------------
 
@@ -119,6 +141,16 @@ class PlotManager:
     @property
     def is_plotting(self) -> bool:
         return self._state in (PlotState.PLOTTING, PlotState.PAUSING)
+
+    @property
+    def position(self) -> tuple[float, float] | None:
+        """The carriage's position in mm from home, when it is known."""
+        return self._position
+
+    @property
+    def origin(self) -> tuple[float, float] | None:
+        """Where the next plot starts, in mm from home, when it is known."""
+        return self._origin
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -133,6 +165,8 @@ class PlotManager:
                 "error": self._error,
                 "job": None if job is None else job.to_dict(live),
                 "last_job": None if last is None else self._summary(last),
+                "position": _xy(self._position),
+                "origin": _xy(self._origin),
             }
 
     @staticmethod
@@ -165,6 +199,7 @@ class PlotManager:
         name: str = "untitled",
         options: PlotOptions | None = None,
         project: str | None = None,
+        dips: int | None = None,
     ) -> PlotJob:
         """Start a plot; `options` (e.g. with project plot settings) default to the machine's."""
         with self._lock:
@@ -176,6 +211,7 @@ class PlotManager:
                 svg=svg,
                 options=options or self.options,
                 project=project,
+                dips=dips,
             )
             self._job = job
             self._error = None
@@ -215,12 +251,33 @@ class PlotManager:
         with self._lock:
             if self.is_plotting:
                 raise InvalidState(f"cannot run {command.value} while {self._state.value}")
-        return self.backend.manual(command, options or self.options, distance_mm)
+        code = self.backend.manual(command, options or self.options, distance_mm)
+        with self._lock:
+            self._track(command, distance_mm, code)
+        return code
+
+    def _track(self, command: ManualCommand, distance_mm: float | None, code: PlotCode) -> None:
+        """Follow the carriage and the plot origin through a manual command."""
+        if code is not PlotCode.OK:
+            if command in _MOVES:
+                self._position = None  # it may have moved part of the way
+            return
+        match command:
+            case ManualCommand.WALK_HOME:
+                self._position = self._origin = (0.0, 0.0)
+            case ManualCommand.WALK_X | ManualCommand.WALK_Y:
+                d = distance_mm or 0.0
+                dx, dy = (d, 0.0) if command is ManualCommand.WALK_X else (0.0, d)
+                self._position = _moved(self._position, dx, dy)
+                self._origin = _moved(self._origin, dx, dy)
+            case ManualCommand.DISABLE_MOTORS:
+                self._position = self._origin = None
 
     # --- worker -------------------------------------------------------------------------
 
     def _launch(self, job: PlotJob, *, resume: bool) -> None:
         self._state = PlotState.PLOTTING
+        self._position = None  # moving
         job.runs += 1
         job.run_started = time.monotonic()
         self._worker = threading.Thread(
@@ -266,6 +323,9 @@ class PlotManager:
             except Exception:
                 logger.exception("could not read resume position")
         with self._lock:
+            # A plot that ends normally returns to its origin; otherwise it stops anywhere.
+            ok = result is not None and result.code is PlotCode.OK
+            self._position = self._origin if ok else None
             if job.run_started is not None:
                 job.plot_time_s += time.monotonic() - job.run_started
             job.run_started = None

@@ -11,6 +11,8 @@ from axiom.draw import Drawing
 from axiom.preview import (
     MEDIA,
     PreviewError,
+    _Layer,
+    _layer_pieces,
     _pieces,
     ensure_preview,
     ensure_thumbnail,
@@ -109,7 +111,8 @@ def test_media_and_surfaces_by_name() -> None:
 def test_paint_fades_per_capacity_and_is_fresh_after_a_dip() -> None:
     brush = MEDIA["brush"]
     line = [(0.0, 0.0), (250.0, 0.0)]
-    pieces = list(_pieces(line, 0.0, 100.0, brush))
+    layer = _Layer((0, 0, 0), 1.0, brush, 100.0, [line])
+    [pieces] = _layer_pieces(layer)
     assert sum(path_length(p) for p, _ in pieces) == pytest.approx(250)
     factors = [f for _, f in pieces]
     assert factors[0] == pytest.approx(1.0, abs=1e-3)
@@ -117,6 +120,14 @@ def test_paint_fades_per_capacity_and_is_fresh_after_a_dip() -> None:
     assert factors[dip - 1] == pytest.approx(brush.faded, abs=0.05)  # nearly dry before the dip
     assert factors[dip] == pytest.approx(1.0, abs=1e-3)  # fresh paint
     assert list(_pieces(line, 0.0, None, brush)) == [(line, 1.0)]  # no capacity: no fading
+
+
+def test_preview_dips_at_path_ends_like_the_reload_plan() -> None:
+    brush = MEDIA["brush"]
+    lines = [[(0.0, 0.0), (60.0, 0.0)], [(0.0, 5.0), (60.0, 5.0)]]
+    first, second = _layer_pieces(_Layer((0, 0, 0), 1.0, brush, 100.0, lines))
+    assert first[-1][1] < 0.7  # the first line uses up 60 % of the paint
+    assert second[0][1] == pytest.approx(1.0, abs=1e-3)  # 60 + 60 > 100: a dip before it
 
 
 # --- rendering ---------------------------------------------------------------------------
