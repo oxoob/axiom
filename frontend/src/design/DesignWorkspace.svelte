@@ -251,7 +251,7 @@
   async function plot(it: Iteration) {
     try {
       const svg = await projects.iterationSvgText(slug, it.number)
-      handoff.artwork = { name: `${project?.title ?? slug} #${it.number}`, svg }
+      handoff.artwork = { name: `${project?.title ?? slug} #${it.number}`, svg, project: slug }
       go('plot')
     } catch (e) {
       notice = { kind: 'error', text: `Plot: ${e instanceof Error ? e.message : String(e)}` }

@@ -44,7 +44,7 @@ def _apply(nd: NextDraw, options: PlotOptions) -> None:
     nd.options.homing = options.homing
     if options.port is not None:
         nd.options.port = options.port
-    for name in ("speed_pendown", "speed_penup", "pen_pos_up", "pen_pos_down"):
+    for name in PlotOptions.PEN_FIELDS:
         value = getattr(options, name)
         if value is not None:
             setattr(nd.options, name, value)

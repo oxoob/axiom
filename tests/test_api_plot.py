@@ -144,3 +144,53 @@ def test_snapshot_events_stream(backend: SimulatedBackend) -> None:
     assert data[0]["state"] == "idle"
     assert any(d["state"] == "plotting" for d in data)
     assert all(e.endswith("\n\n") for e in events)
+
+
+def test_project_plot_settings_apply_to_check_plot_and_manual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[PlotOptions] = []
+
+    def recording_estimate(svg: str, options: PlotOptions) -> Estimate:
+        seen.append(options)
+        return fake_estimate(svg, options)
+
+    backend = SimulatedBackend(speed=50, estimator=recording_estimate, tick_s=0.005)
+    manual_options: list[PlotOptions] = []
+    original_manual = backend.manual
+
+    def recording_manual(command, options, distance_mm=None):  # type: ignore[no-untyped-def]
+        manual_options.append(options)
+        return original_manual(command, options, distance_mm)
+
+    backend.manual = recording_manual  # type: ignore[method-assign]
+    monkeypatch.setenv("AXIOM_FRONTEND_DIST", str(tmp_path / "no-dist"))
+    client = TestClient(create_app(load_settings(tmp_path / "home"), backend=backend))
+    slug = client.post(
+        "/api/projects", json={"title": "Brush", "size": {"width_mm": 100, "height_mm": 100}}
+    ).json()["slug"]
+    client.put(
+        f"/api/projects/{slug}/plot-settings", json={"pen_pos_down": 30, "speed_pendown": 15}
+    )
+
+    checked = client.post("/api/plot/check", json={"svg": SVG, "project": slug}).json()
+    assert checked["settings"] == {"speed_pendown": 15, "pen_pos_down": 30}
+    assert (seen[-1].pen_pos_down, seen[-1].speed_pendown, seen[-1].pen_pos_up) == (30, 15, None)
+    plain = client.post("/api/plot/check", json={"svg": SVG}).json()
+    assert plain["settings"] == {} and seen[-1].pen_pos_down is None
+
+    client.post("/api/plotter/manual", json={"command": "lower_pen", "project": slug})
+    assert manual_options[-1].pen_pos_down == 30
+
+    job = client.post("/api/plot", json={"svg": SVG, "name": "b", "project": slug}).json()["job"]
+    assert (job["project"], job["settings"]) == (slug, {"speed_pendown": 15, "pen_pos_down": 30})
+    wait_for(lambda: state(client) == "idle")
+    assert client.post("/api/plot/check", json={"svg": SVG, "project": "nope"}).status_code == 404
+
+
+def test_plot_options_with_settings() -> None:
+    base = PlotOptions(pen_pos_up=70)
+    applied = base.with_settings({"pen_pos_down": 25, "pen_pos_up": None, "reordering": 2})
+    assert (applied.pen_pos_up, applied.pen_pos_down, applied.reordering) == (70, 25, 2)
+    assert applied.pen_settings() == {"pen_pos_up": 70, "pen_pos_down": 25, "reordering": 2}
+    assert base.pen_pos_down is None  # unchanged (frozen)

@@ -12,8 +12,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from axiom.plotter import ManualCommand, PlotManager
+from axiom.plotter import ManualCommand, PlotManager, PlotOptions
 from axiom.plotter.models import ModelInfo, model_info
+from axiom.projects import ProjectStore
 from axiom.svg_check import check_svg
 
 logger = logging.getLogger(__name__)
@@ -36,14 +37,28 @@ Manager = Annotated[PlotManager, Depends(get_manager)]
 Machine = Annotated[ModelInfo, Depends(get_machine)]
 
 
+# A project slug: its plot settings (pen heights, speeds, reordering) apply.
+ProjectSlug = Annotated[str | None, Field(default=None, max_length=60)]
+
+
 class PlotRequest(BaseModel):
     svg: str = Field(min_length=1, max_length=MAX_SVG_CHARS)
     name: str = Field(default="untitled", min_length=1, max_length=200)
+    project: ProjectSlug = None
 
 
 class ManualRequest(BaseModel):
     command: ManualCommand
     distance_mm: float | None = Field(default=None, ge=-500, le=500)
+    project: ProjectSlug = None
+
+
+def plot_options(request: Request, manager: PlotManager, project: str | None) -> PlotOptions:
+    """The machine's options, with the project's plot settings when a project is given."""
+    if project is None:
+        return manager.options
+    store: ProjectStore = request.app.state.projects
+    return manager.options.with_settings(store.plot_settings(project).model_dump())
 
 
 def machine_dict(machine: ModelInfo) -> dict[str, Any]:
@@ -61,13 +76,16 @@ def machine(machine: Machine) -> dict[str, Any]:
 
 
 @router.post("/plot/check")
-def check(body: PlotRequest, manager: Manager, machine: Machine) -> dict[str, Any]:
-    """Validate an SVG and estimate the plot, without plotting."""
+def check(
+    body: PlotRequest, request: Request, manager: Manager, machine: Machine
+) -> dict[str, Any]:
+    """Validate an SVG and estimate the plot (with the project's settings), without plotting."""
+    options = plot_options(request, manager, body.project)
     result = check_svg(body.svg, machine)
     estimate = None
     if result.ok:
         try:
-            est = manager.estimate(body.svg)
+            est = manager.estimate(body.svg, options)
             estimate = {
                 "time_s": round(est.time_s, 1),
                 "total_mm": round(est.total_mm, 1),
@@ -77,15 +95,23 @@ def check(body: PlotRequest, manager: Manager, machine: Machine) -> dict[str, An
         except Exception as exc:
             logger.exception("estimate failed")
             result.errors.append(f"the plot preview failed: {exc}")
-    return {"check": result.to_dict(), "estimate": estimate, "machine": machine_dict(machine)}
+    return {
+        "check": result.to_dict(),
+        "estimate": estimate,
+        "machine": machine_dict(machine),
+        "settings": options.pen_settings(),
+    }
 
 
 @router.post("/plot")
-def start(body: PlotRequest, manager: Manager, machine: Machine) -> dict[str, Any]:
+def start(
+    body: PlotRequest, request: Request, manager: Manager, machine: Machine
+) -> dict[str, Any]:
+    options = plot_options(request, manager, body.project)
     result = check_svg(body.svg, machine)
     if not result.ok:
         raise HTTPException(status_code=422, detail={"check": result.to_dict()})
-    manager.start(body.svg, name=body.name)
+    manager.start(body.svg, name=body.name, options=options, project=body.project)
     return manager.snapshot()
 
 
@@ -113,8 +139,10 @@ def plotter_state(manager: Manager) -> dict[str, Any]:
 
 
 @router.post("/plotter/manual")
-def manual(body: ManualRequest, manager: Manager) -> dict[str, Any]:
-    code = manager.manual(body.command, body.distance_mm)
+def manual(body: ManualRequest, request: Request, manager: Manager) -> dict[str, Any]:
+    """Manual control; with a project, pen up/down use its pen heights."""
+    options = plot_options(request, manager, body.project)
+    code = manager.manual(body.command, body.distance_mm, options)
     return {"code": int(code), "message": code.message, "plotter": manager.snapshot()}
 
 

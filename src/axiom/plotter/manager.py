@@ -52,6 +52,7 @@ class PlotJob:
     name: str
     svg: str
     options: PlotOptions
+    project: str | None = None  # the project whose plot settings the options carry
     estimate: Estimate | None = None
     runs: int = 0
     plot_time_s: float = 0.0  # time spent plotting in finished runs
@@ -90,6 +91,8 @@ class PlotJob:
             "elapsed_s": round(elapsed, 1),
             "remaining_s": None if remaining is None else round(remaining, 1),
             "resume_position_mm": self.resume_position_mm,
+            "project": self.project,
+            "settings": self.options.pen_settings(),
         }
 
 
@@ -143,8 +146,8 @@ class PlotManager:
             "plot_time_s": round(job.plot_time_s, 1),
         }
 
-    def estimate(self, svg: str) -> Estimate:
-        return self.backend.estimate(svg, self.options)
+    def estimate(self, svg: str, options: PlotOptions | None = None) -> Estimate:
+        return self.backend.estimate(svg, options or self.options)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Wait for the current run to end; True if it ended (for tests and shutdown)."""
@@ -156,11 +159,24 @@ class PlotManager:
 
     # --- commands -----------------------------------------------------------------------
 
-    def start(self, svg: str, name: str = "untitled") -> PlotJob:
+    def start(
+        self,
+        svg: str,
+        name: str = "untitled",
+        options: PlotOptions | None = None,
+        project: str | None = None,
+    ) -> PlotJob:
+        """Start a plot; `options` (e.g. with project plot settings) default to the machine's."""
         with self._lock:
             if self._state not in (PlotState.IDLE, PlotState.ERROR):
                 raise InvalidState(f"cannot start a plot while {self._state.value}")
-            job = PlotJob(id=uuid.uuid4().hex[:8], name=name, svg=svg, options=self.options)
+            job = PlotJob(
+                id=uuid.uuid4().hex[:8],
+                name=name,
+                svg=svg,
+                options=options or self.options,
+                project=project,
+            )
             self._job = job
             self._error = None
             self._launch(job, resume=False)
@@ -190,11 +206,16 @@ class PlotManager:
             self._error = None
             self._state = PlotState.IDLE
 
-    def manual(self, command: ManualCommand, distance_mm: float | None = None) -> PlotCode:
+    def manual(
+        self,
+        command: ManualCommand,
+        distance_mm: float | None = None,
+        options: PlotOptions | None = None,
+    ) -> PlotCode:
         with self._lock:
             if self.is_plotting:
                 raise InvalidState(f"cannot run {command.value} while {self._state.value}")
-        return self.backend.manual(command, self.options, distance_mm)
+        return self.backend.manual(command, options or self.options, distance_mm)
 
     # --- worker -------------------------------------------------------------------------
 

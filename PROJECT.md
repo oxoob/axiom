@@ -171,6 +171,10 @@ Plot Dashboard (`frontend/src/PlotDashboard.svelte`):
 - "remaining" is based on the estimate for the real plotter, also when the simulated plotter runs faster.
 - verified end to end on the simulated plotter in the browser (check, plot, pause, resume with no backwards progress, manual jog, oversized SVG rejected, phone width); not yet on the real NextDraw.
 
+# Project plot settings
+- Each project has plot settings (`config.yaml`): pen up and pen down height, speed with the pen down and up (% of the NextDraw range), and reordering (0–4). Empty means the machine's default. They are edited on the project page ("Plot settings").
+- "Plot" on an iteration hands the project along to the Plot Dashboard. The check (estimate), the plot and the manual Pen up/down/toggle then use the project's settings over the machine's (`project` in `POST /api/plot/check`, `POST /api/plot`, `POST /api/plotter/manual`). The dashboard shows the settings in effect for the artwork and for the running job; an SVG chosen from a file plots with the machine's defaults.
+
 # Paint reloading (phase 4)
 The NextDraw software has no native paint-dipping support, so this project implements it:
 - each special area has a position (taught via jogging), a type (paint/water/rag/...) and an optional pen-down depth for dipping.
@@ -255,7 +259,7 @@ Implementation (`src/axiom/projects/`, API in `src/axiom/api_projects.py`):
   * list: cards with a cover (thumbnail, else final SVG, else the newest iteration's SVG), size, iteration count and final badge.
   * new / edit: title, page size presets (A5, A4, A3, Letter, squares, custom) with orientation and a live check against the plotter travel, surface, one tool per layer (kind, name, width, colour, mm per dip), special areas, notes.
   * project page: iterations newest first with preview, "based on #n" links, status and error, estimate and check warnings; actions Plot (hands the SVG to the Plot Dashboard), Make final, SVG, Generator; final artwork; tools and special areas; the conversation with links to iterations; Edit and Delete (to trash, with confirmation). "Open in Design" opens the project in the Design Area.
-- not yet: applying a project's plot settings when plotting, editing a generator script by hand, and backups of the projects folder.
+- not yet: editing a generator script by hand, and backups of the projects folder.
 
 # Initialize a project
 - Set the size

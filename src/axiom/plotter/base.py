@@ -11,8 +11,9 @@ Units: millimetres and seconds throughout.
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from axiom.config import PlotterSettings
@@ -90,6 +91,19 @@ class PlotOptions:
     speed_penup: int | None = None  # 1-100
     pen_pos_up: int | None = None  # 0-100
     pen_pos_down: int | None = None  # 0-100
+    reordering: int | None = None  # 0-4: NextDraw plot optimization
+
+    # The pen and plot settings a project may set (None there: keep the machine's value).
+    PEN_FIELDS = ("speed_pendown", "speed_penup", "pen_pos_up", "pen_pos_down", "reordering")
+
+    def with_settings(self, settings: Mapping[str, Any]) -> PlotOptions:
+        """These options with a project's plot settings applied (None values are skipped)."""
+        changes = {k: settings[k] for k in self.PEN_FIELDS if settings.get(k) is not None}
+        return replace(self, **changes)
+
+    def pen_settings(self) -> dict[str, int]:
+        """The pen and plot settings that are set (for display)."""
+        return {k: getattr(self, k) for k in self.PEN_FIELDS if getattr(self, k) is not None}
 
     @classmethod
     def from_settings(cls, settings: PlotterSettings) -> PlotOptions:

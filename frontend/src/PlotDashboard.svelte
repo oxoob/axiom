@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     api,
+    describePenSettings,
     formatDuration,
     formatLength,
     subscribePlotter,
@@ -15,6 +16,7 @@
     name: string
     svg: string
     url: string
+    project?: string // its plot settings apply (check, plot, pen up/down)
   }
 
   let machine = $state<Machine | null>(null)
@@ -49,19 +51,19 @@
     const pending = handoff.artwork
     if (pending) {
       handoff.artwork = null
-      loadArtwork(pending.name, pending.svg)
+      loadArtwork(pending.name, pending.svg, pending.project)
     }
   })
 
-  async function loadArtwork(name: string, svg: string) {
+  async function loadArtwork(name: string, svg: string, project?: string) {
     if (artwork) URL.revokeObjectURL(artwork.url)
     const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }))
-    artwork = { name, svg, url }
+    artwork = { name, svg, url, project }
     checked = null
     notice = null
     checking = true
     try {
-      checked = await api.check(svg, name)
+      checked = await api.check(svg, name, project)
     } catch (e) {
       notice = { kind: 'error', text: `Check failed: ${e instanceof Error ? e.message : String(e)}` }
     } finally {
@@ -92,8 +94,8 @@
 
   function startPlot() {
     if (!artwork) return
-    const { svg, name } = artwork
-    act('Start', () => api.start(svg, name))
+    const { svg, name, project } = artwork
+    act('Start', () => api.start(svg, name, project))
   }
 
   function cancelPlot() {
@@ -104,7 +106,7 @@
 
   function manual(command: ManualCommand, distance?: number) {
     act('Manual control', async () => {
-      const result = await api.manual(command, distance)
+      const result = await api.manual(command, distance, artwork?.project)
       snapshot = result.plotter
       notice = { kind: result.code === 0 ? 'ok' : 'error', text: `${command}: ${result.message}` }
     })
@@ -146,6 +148,13 @@
           <dt>Total travel</dt>
           <dd>{formatLength(checked.estimate.total_mm)}</dd>
         {/if}
+        <dt>Plot settings</dt>
+        <dd>
+          {describePenSettings(checked.settings)}
+          {#if artwork?.project}
+            <span class="muted small">(from the project; <a href="#/projects/{artwork.project}">edit</a>)</span>
+          {/if}
+        </dd>
       </dl>
       {#each checked.check.errors as error}
         <p class="msg error">{error}</p>
@@ -190,6 +199,8 @@
         <dd>{formatDuration(job.elapsed_s)}</dd>
         <dt>Remaining</dt>
         <dd>{formatDuration(job.remaining_s)}</dd>
+        <dt>Settings</dt>
+        <dd>{describePenSettings(job.settings)}</dd>
         {#if job.resume_position_mm != null && plotState === 'paused'}
           <dt>Resumes at</dt>
           <dd>{formatLength(job.resume_position_mm)} of drawing</dd>
@@ -226,6 +237,9 @@
 
   <section class="card manual">
     <h3>Manual controls</h3>
+    {#if artwork?.project && checked}
+      <p class="muted small">Pen up and down use the project's pen heights: {describePenSettings(checked.settings)}.</p>
+    {/if}
     <fieldset disabled={plotting || busy}>
       <div class="buttons">
         <button onclick={() => manual('raise_pen')}>Pen up</button>

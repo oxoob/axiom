@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     CARD_PX,
+    describePenSettings,
     formatDate,
     formatDuration,
     formatLength,
@@ -8,6 +9,7 @@
     projectUrls,
     type Iteration,
     type Message,
+    type PlotSettings,
     type Project,
   } from '../api'
   import { handoff } from '../handoff.svelte'
@@ -58,6 +60,40 @@
     })
   }
 
+  // Plot settings: empty = the machine's default.
+  const PLOT_FIELDS: { key: keyof PlotSettings; label: string; max: number; hint: string }[] = [
+    { key: 'pen_pos_up', label: 'Pen up height', max: 100, hint: '% of the pen lift range' },
+    { key: 'pen_pos_down', label: 'Pen down height', max: 100, hint: '% (lower = deeper)' },
+    { key: 'speed_pendown', label: 'Speed, pen down', max: 100, hint: '% of the maximum' },
+    { key: 'speed_penup', label: 'Speed, pen up', max: 100, hint: '% of the maximum' },
+    { key: 'reordering', label: 'Reordering', max: 4, hint: '0 none … 4 full: fewer pen-up moves' },
+  ]
+  // Number inputs bind numbers (null when empty).
+  let plotForm = $state<Record<string, number | string | null>>({})
+  let editingPlot = $state(false)
+
+  function editPlotSettings() {
+    if (!project) return
+    const current = project.plot_settings
+    plotForm = Object.fromEntries(PLOT_FIELDS.map((f) => [f.key, current[f.key]]))
+    editingPlot = true
+  }
+
+  function savePlotSettings() {
+    run('Plot settings', async () => {
+      const values = Object.fromEntries(
+        PLOT_FIELDS.map((f) => {
+          const raw = plotForm[f.key]
+          return [f.key, raw == null || raw === '' ? null : Number(raw)]
+        }),
+      ) as unknown as PlotSettings
+      const saved = await projects.setPlotSettings(slug, values)
+      if (project) project = { ...project, plot_settings: saved }
+      editingPlot = false
+      notice = { kind: 'ok', text: 'Plot settings saved: plots from this project use them.' }
+    })
+  }
+
   function unfinalize() {
     run('Unmake final', async () => {
       project = await projects.unfinalize(slug)
@@ -68,7 +104,7 @@
   function plot(it: Iteration) {
     run('Plot', async () => {
       const svg = await projects.iterationSvgText(slug, it.number)
-      handoff.artwork = { name: `${project?.title ?? slug} #${it.number}`, svg }
+      handoff.artwork = { name: `${project?.title ?? slug} #${it.number}`, svg, project: slug }
       go('plot')
     })
   }
@@ -193,6 +229,30 @@
           <button onclick={unfinalize} disabled={busy}>Unmake final</button>
         {:else}
           <p class="muted small">Not finalized yet. “Make final” on an iteration marks it as the finished artwork: its SVG becomes the final plot file and its preview the project's thumbnail. It can be changed or undone.</p>
+        {/if}
+      </section>
+
+      <section class="card">
+        <h3>Plot settings</h3>
+        {#if editingPlot}
+          <form class="plot-settings" onsubmit={(e) => { e.preventDefault(); savePlotSettings() }}>
+            {#each PLOT_FIELDS as f (f.key)}
+              <label class="small">
+                <span>{f.label}</span>
+                <input type="number" min="0" max={f.max} step="1" bind:value={plotForm[f.key]}
+                  placeholder="machine default" />
+                <span class="muted">{f.hint}</span>
+              </label>
+            {/each}
+            <div class="buttons">
+              <button class="primary" type="submit" disabled={busy}>Save</button>
+              <button type="button" onclick={() => (editingPlot = false)}>Cancel</button>
+            </div>
+          </form>
+        {:else}
+          <p class="small">{describePenSettings(Object.fromEntries(Object.entries(project.plot_settings).filter(([, v]) => v != null)))}</p>
+          <p class="muted small">Used when an iteration of this project is plotted, and by Pen up/down on the Plot Dashboard. Empty fields use the machine's defaults.</p>
+          <button onclick={editPlotSettings} disabled={busy}>Edit</button>
         {/if}
       </section>
 
@@ -428,5 +488,17 @@
     .thumb {
       max-width: 12rem;
     }
+  }
+
+  .plot-settings label {
+    display: grid;
+    grid-template-columns: 8.5rem 5.5rem 1fr;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.35rem;
+  }
+
+  .plot-settings input {
+    width: 100%;
   }
 </style>

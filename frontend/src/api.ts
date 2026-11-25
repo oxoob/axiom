@@ -33,6 +33,25 @@ export interface CheckResponse {
   check: SvgCheck
   estimate: Estimate | null
   machine: Machine
+  /** Pen and plot settings in effect (a project's, over the machine's); empty: defaults. */
+  settings: PenSettings
+}
+
+export type PenSettings = Partial<Record<keyof PlotSettings, number>>
+
+/** Plot settings in words, e.g. "pen down 30 %, speed down 15 %". */
+export function describePenSettings(s: PenSettings): string {
+  const labels: Record<keyof PlotSettings, string> = {
+    pen_pos_up: 'pen up',
+    pen_pos_down: 'pen down',
+    speed_pendown: 'speed down',
+    speed_penup: 'speed up',
+    reordering: 'reordering',
+  }
+  const parts = (Object.keys(labels) as (keyof PlotSettings)[])
+    .filter((k) => s[k] != null)
+    .map((k) => (k === 'reordering' ? `reordering ${s[k]}` : `${labels[k]} ${s[k]} %`))
+  return parts.length ? parts.join(', ') : 'machine defaults'
 }
 
 export type PlotState = 'idle' | 'plotting' | 'pausing' | 'paused' | 'error'
@@ -47,6 +66,8 @@ export interface JobInfo {
   elapsed_s: number
   remaining_s: number | null
   resume_position_mm: number | null
+  project: string | null
+  settings: PenSettings
 }
 
 export interface LastJob {
@@ -128,13 +149,15 @@ export const api = {
   status: () => request<ServerStatus>('GET', '/api/status'),
   machine: () => request<Machine>('GET', '/api/machine'),
   plotter: () => request<PlotterSnapshot>('GET', '/api/plotter'),
-  check: (svg: string, name: string) => request<CheckResponse>('POST', '/api/plot/check', { svg, name }),
-  start: (svg: string, name: string) => request<PlotterSnapshot>('POST', '/api/plot', { svg, name }),
+  check: (svg: string, name: string, project?: string) =>
+    request<CheckResponse>('POST', '/api/plot/check', { svg, name, project }),
+  start: (svg: string, name: string, project?: string) =>
+    request<PlotterSnapshot>('POST', '/api/plot', { svg, name, project }),
   pause: () => request<PlotterSnapshot>('POST', '/api/plot/pause'),
   resume: () => request<PlotterSnapshot>('POST', '/api/plot/resume'),
   cancel: () => request<PlotterSnapshot>('POST', '/api/plot/cancel'),
-  manual: (command: ManualCommand, distance_mm?: number) =>
-    request<ManualResponse>('POST', '/api/plotter/manual', { command, distance_mm }),
+  manual: (command: ManualCommand, distance_mm?: number, project?: string) =>
+    request<ManualResponse>('POST', '/api/plotter/manual', { command, distance_mm, project }),
 }
 
 // --- Projects ---------------------------------------------------------------------------
@@ -279,6 +302,8 @@ export const projects = {
   finalize: (slug: string, iteration: number) =>
     request<Project>('POST', `${projectPath(slug)}/finalize`, { iteration }),
   unfinalize: (slug: string) => request<Project>('DELETE', `${projectPath(slug)}/finalize`),
+  setPlotSettings: (slug: string, settings: PlotSettings) =>
+    request<PlotSettings>('PUT', `${projectPath(slug)}/plot-settings`, settings),
   async iterationSvgText(slug: string, n: number): Promise<string> {
     const response = await fetch(projectUrls.iterationSvg(slug, n))
     if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, null)
