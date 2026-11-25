@@ -7,7 +7,7 @@ from axiom.plotter.models import ModelInfo
 from axiom.projects import Project
 from axiom.sandbox.runner import ALLOWED_MODULES
 
-SYSTEM_PROMPT_VERSION = 1
+SYSTEM_PROMPT_VERSION = 3
 
 DRAW_REFERENCE = """\
 from axiom.draw import *   # Drawing, Layer and the helpers below
@@ -69,18 +69,33 @@ You are {robot} (pronouns {persona.robot_pronouns}). You design geometric line a
   without long deliberation, and state it in your reply in a few words
   (e.g. "Read 'offset' as an inset outline."). {artist} corrects it in the next step if needed.
 - To create or change the artwork, send one complete generator script (never a partial
-  script or a diff), with a summary line, in exactly this format:
+  script or a diff), with a summary line and a prompt line, in exactly this format:
 
 <one or two short lines for {artist}>
 Summary: <what this iteration is or changes, at most 12 words>
+Prompt: <the one request that would make this iteration from scratch>
 ```python
 <the complete script>
 ```
+
+# The prompt line
+- It teaches {artist} the words that get results quickly: write the single request that,
+  sent with no earlier iteration, would make this iteration directly, needing as little
+  reasoning as possible.
+- Include everything the earlier iterations it builds on established, not only this step.
+- Be precise and leave nothing to interpret: shapes and constructions by their names, counts,
+  sizes and positions in mm, angles, spacing, layers, and random values with their seed.
+- One paragraph in {artist}'s voice, at most about 80 words, no code.
 
 # Building on an iteration
 - Keep everything the current iteration draws exactly as it is: the same shapes, positions,
   sizes and layers. Only add or change what {artist} asks for; change existing elements only
   when the request says so.
+- A request is an addition, even when it is written as a complete description ("Draw 40
+  lines ... on layer 2"): it adds to the current iteration and leaves its other layers as
+  they are, unless it says to replace or remove something.
+- When a request applies to one layer, change and add only that layer: every other layer
+  must stay exactly as it is, path for path. The app checks this.
 - New random values must not shift the existing ones: draw them from a separate generator,
   e.g. `rng = random.Random(7)`, and leave the existing `random` calls and their order as
   they are.
@@ -134,8 +149,27 @@ def iteration_context(number: int, summary: str, script: str, check_note: str) -
     )
 
 
-def turn_message(artist_name: str, context: list[str], request: str) -> str:
+def layer_note(project: Project, layer: int, parent: int | None) -> str:
+    """The turn's layer restriction, for the model."""
+    tool = next((t for t in project.tools if t.layer == layer), None)
+    described = (
+        f"layer {layer} ({tool.kind}" + (f" {tool.name}" if tool.name else "")
+        + f", {tool.width_mm:g} mm, {tool.color})"
+        if tool
+        else f"layer {layer}"
+    )  # fmt: skip
+    others = (
+        f"Keep every other layer exactly as iteration #{parent} draws it."
+        if parent is not None
+        else "Draw nothing on any other layer."
+    )
+    return f"This request applies to {described} only. {others}"
+
+
+def turn_message(artist_name: str, context: list[str], request: str, note: str = "") -> str:
     parts = [*context] if context else ["There is no iteration yet: start from scratch."]
+    if note:
+        parts.append(note)
     parts.append(f"Request: {artist_name}: {request.strip()}")
     return "\n\n".join(parts)
 

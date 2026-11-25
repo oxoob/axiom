@@ -11,7 +11,7 @@ Layout (one folder per project under the projects directory):
         generator.py          generator script that produced the SVG
         reasoning.txt         the LLM's reasoning ("thinking") for this attempt, if any
         out.svg               plot SVG (absent if the generator failed)
-        preview.png           simulated render (phase 3)
+        preview.png           simulated render (axiom.preview), rendered on demand
       final.svg               copy of the finalized iteration's SVG
       thumbnail.png           copy of the finalized iteration's preview
     .trash/                   deleted projects, moved here (never removed by the app)
@@ -273,6 +273,7 @@ class ProjectStore:
         text: str,
         iteration: int | None = None,
         model: str | None = None,
+        layer: int | None = None,
     ) -> Message:
         with self._lock:
             path = self._dir(slug) / CONVERSATION_FILE
@@ -286,6 +287,7 @@ class ProjectStore:
                 text=text,
                 iteration=iteration,
                 model=model,
+                layer=layer,
             )
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(message.model_dump_json() + "\n")
@@ -329,11 +331,13 @@ class ProjectStore:
         svg: str | None,
         parent: int | Literal["latest"] | None = "latest",
         summary: str = "",
+        prompt: str | None = None,
         message: int | None = None,
         error: str | None = None,
         check: dict[str, Any] | None = None,
         estimate: dict[str, Any] | None = None,
         preview_png: bytes | None = None,
+        preview_key: str | None = None,
         reasoning: str | None = None,
         model: str | None = None,
         stats: dict[str, Any] | None = None,
@@ -368,6 +372,7 @@ class ProjectStore:
                 parent=parent,
                 created=now(),
                 summary=summary,
+                prompt=prompt or None,
                 message=message,
                 status="error" if error is not None else "ok",
                 error=error,
@@ -375,6 +380,7 @@ class ProjectStore:
                 estimate=estimate,
                 has_svg=svg is not None,
                 has_preview=preview_png is not None,
+                preview_key=preview_key if preview_png is not None else None,
                 has_reasoning=bool(reasoning),
                 model=model,
                 stats=stats,
@@ -384,13 +390,17 @@ class ProjectStore:
             self._touch(slug)
             return iteration
 
-    def set_preview(self, slug: str, number: int, png: bytes) -> Iteration:
+    def set_preview(self, slug: str, number: int, png: bytes, key: str | None = None) -> Iteration:
+        """Store an iteration's preview; for the final iteration also the thumbnail."""
         with self._lock:
             path = self._iteration_dir(slug, number)
             _atomic_write(path / PREVIEW_FILE, png)
             iteration = self.iteration(slug, number)
             iteration.has_preview = True
+            iteration.preview_key = key
             _write_yaml(path / ITERATION_FILE, iteration)
+            if self.get(slug).final_iteration == number:
+                _atomic_write(self._dir(slug) / THUMBNAIL, png)
             return iteration
 
     # finalize
@@ -413,6 +423,18 @@ class ProjectStore:
             project = self.get(slug)
             project.final_iteration = number
             project.finalized = project.updated = now()
+            _write_yaml(project_dir / PROJECT_FILE, project)
+            return project
+
+    def unfinalize(self, slug: str) -> Project:
+        """No final artwork any more: final.svg and thumbnail.png go, iterations stay."""
+        with self._lock:
+            project_dir = self._dir(slug)
+            (project_dir / FINAL_SVG).unlink(missing_ok=True)
+            (project_dir / THUMBNAIL).unlink(missing_ok=True)
+            project = self.get(slug)
+            project.final_iteration = project.finalized = None
+            project.updated = now()
             _write_yaml(project_dir / PROJECT_FILE, project)
             return project
 

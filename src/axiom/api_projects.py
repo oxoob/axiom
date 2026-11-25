@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from axiom.plotter import PlotManager
 from axiom.plotter.models import ModelInfo, model_info
+from axiom.preview import (
+    LONG_SIDE_PX,
+    PreviewError,
+    ensure_preview,
+    ensure_thumbnail,
+    scaled_png,
+)
 from axiom.projects import (
     PageSize,
     PlotSettings,
@@ -81,6 +89,21 @@ def _check_size(size: PageSize | None, machine: ModelInfo) -> None:
                 f"{machine.travel_y_mm:.0f} mm"
             ),
         )
+
+
+# Previews change when a project's tools or surface change: browsers revalidate (ETag).
+PreviewWidth = Annotated[int | None, Query(ge=32, le=LONG_SIDE_PX)]
+PREVIEW_HEADERS = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+
+
+def _png(make: Callable[[], Path], width: int | None) -> Response:
+    try:
+        path = make()
+    except PreviewError as exc:
+        raise HTTPException(422, f"no preview: {exc}") from None
+    if width is not None:
+        return Response(scaled_png(path, width), media_type="image/png", headers=PREVIEW_HEADERS)
+    return FileResponse(path, media_type="image/png", headers=PREVIEW_HEADERS)
 
 
 def _file(path: Path, media_type: str) -> FileResponse:
@@ -214,8 +237,9 @@ def iteration_reasoning(slug: str, number: int, store: Store) -> FileResponse:
 
 
 @router.get("/{slug}/iterations/{number}/preview.png")
-def iteration_preview(slug: str, number: int, store: Store) -> FileResponse:
-    return _file(store.iteration_file(slug, number, "preview"), "image/png")
+def iteration_preview(slug: str, number: int, store: Store, width: PreviewWidth = None) -> Response:
+    """The simulated render; made (again) on first request or when the tools changed."""
+    return _png(lambda: ensure_preview(store, slug, number), width)
 
 
 # --- final artwork ----------------------------------------------------------------------
@@ -227,11 +251,17 @@ def finalize(slug: str, body: FinalizeRequest, store: Store) -> dict[str, Any]:
     return store.to_json(slug)
 
 
+@router.delete("/{slug}/finalize")
+def unfinalize(slug: str, store: Store) -> dict[str, Any]:
+    store.unfinalize(slug)
+    return store.to_json(slug)
+
+
 @router.get("/{slug}/final.svg")
 def final_svg(slug: str, store: Store) -> FileResponse:
     return _file(store.final_file(slug, "svg"), "image/svg+xml")
 
 
 @router.get("/{slug}/thumbnail.png")
-def thumbnail(slug: str, store: Store) -> Response:
-    return _file(store.final_file(slug, "thumbnail"), "image/png")
+def thumbnail(slug: str, store: Store, width: PreviewWidth = None) -> Response:
+    return _png(lambda: ensure_thumbnail(store, slug), width)

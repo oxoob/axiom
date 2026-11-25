@@ -394,4 +394,7 @@ class FakeClient:
         key = next((k for k in _FAKE_SHAPES if k in request), "circles")
         summary, code = _FAKE_SHAPES[key]
         note = "Fixed the generator. " if repairing else ""
-        return f"{note}Drew {summary}.\n\nSummary: {summary}\n\n```python\n{code}```"
+        prompt = f"Draw {summary}, centred on the page with a 15 mm margin, on layer 1."
+        return (
+            f"{note}Drew {summary}.\n\nSummary: {summary}\nPrompt: {prompt}\n\n```python\n{code}```"
+        )

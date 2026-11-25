@@ -190,6 +190,8 @@ export interface Iteration {
   parent: number | null
   created: string
   summary: string
+  /** The Robot's request that would make this iteration from scratch. */
+  prompt?: string | null
   message: number | null
   status: 'ok' | 'error'
   error: string | null
@@ -239,6 +241,8 @@ export interface Message {
   text: string
   iteration: number | null
   model: string | null
+  /** An artist request for one layer only (the others stay as they are). */
+  layer?: number | null
 }
 
 const projectPath = (slug: string) => `/api/projects/${encodeURIComponent(slug)}`
@@ -247,16 +251,21 @@ export const projectUrls = {
   iterationSvg: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/out.svg`,
   iterationGenerator: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/generator.py`,
   iterationReasoning: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/reasoning.txt`,
-  iterationPreview: (slug: string, n: number) => `${projectPath(slug)}/iterations/${n}/preview.png`,
+  /** The simulated render; `width` asks for a smaller copy (cards, lists). */
+  iterationPreview: (slug: string, n: number, width?: number) =>
+    `${projectPath(slug)}/iterations/${n}/preview.png${width ? `?width=${width}` : ''}`,
   finalSvg: (slug: string) => `${projectPath(slug)}/final.svg`,
-  thumbnail: (slug: string) => `${projectPath(slug)}/thumbnail.png`,
+  thumbnail: (slug: string, width?: number) =>
+    `${projectPath(slug)}/thumbnail.png${width ? `?width=${width}` : ''}`,
 }
+
+export const CARD_PX = 480 // preview width for cards and lists
 
 /** Best available cover image for a project card, or null. */
 export function coverUrl(p: ProjectSummary): string | null {
-  if (p.has_thumbnail) return projectUrls.thumbnail(p.slug)
-  if (p.has_final) return projectUrls.finalSvg(p.slug)
-  if (p.latest_svg_iteration != null) return projectUrls.iterationSvg(p.slug, p.latest_svg_iteration)
+  // Previews are rendered by the server on first request.
+  if (p.final_iteration != null) return projectUrls.thumbnail(p.slug, CARD_PX)
+  if (p.latest_svg_iteration != null) return projectUrls.iterationPreview(p.slug, p.latest_svg_iteration, CARD_PX)
   return null
 }
 
@@ -269,6 +278,7 @@ export const projects = {
   conversation: (slug: string) => request<Message[]>('GET', `${projectPath(slug)}/conversation`),
   finalize: (slug: string, iteration: number) =>
     request<Project>('POST', `${projectPath(slug)}/finalize`, { iteration }),
+  unfinalize: (slug: string) => request<Project>('DELETE', `${projectPath(slug)}/finalize`),
   async iterationSvgText(slug: string, n: number): Promise<string> {
     const response = await fetch(projectUrls.iterationSvg(slug, n))
     if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, null)
@@ -279,7 +289,15 @@ export const projects = {
 // --- Design ----------------------------------------------------------------------------
 
 export type DesignState = 'idle' | 'running' | 'done' | 'failed' | 'cancelled'
-export type DesignPhase = 'starting' | 'thinking' | 'writing' | 'running' | 'checking' | 'estimating' | 'done'
+export type DesignPhase =
+  | 'starting'
+  | 'thinking'
+  | 'writing'
+  | 'running'
+  | 'checking'
+  | 'estimating'
+  | 'rendering'
+  | 'done'
 /** 'latest' = the newest working iteration; null = a fresh start; or an iteration number. */
 export type Parent = number | 'latest' | null
 
@@ -310,8 +328,8 @@ export interface ModelList {
 }
 
 export const design = {
-  start: (slug: string, text: string, parent: Parent, model: string | null) =>
-    request<DesignJob>('POST', `${projectPath(slug)}/design`, { text, parent, model }),
+  start: (slug: string, text: string, parent: Parent, model: string | null, layer: number | null = null) =>
+    request<DesignJob>('POST', `${projectPath(slug)}/design`, { text, parent, model, layer }),
   state: (slug: string) => request<DesignJob>('GET', `${projectPath(slug)}/design`),
   cancel: (slug: string) => request<DesignJob>('POST', `${projectPath(slug)}/design/cancel`),
   models: () => request<ModelList>('GET', '/api/llm/models'),

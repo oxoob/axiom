@@ -27,14 +27,17 @@ from axiom.design.reply import Reply, parse_reply
 from axiom.llm import ChatMessage, LLMCancelled, LLMClient, LLMError, create_client, resolve_model
 from axiom.plotter.base import Estimate
 from axiom.plotter.models import ModelInfo, model_info
-from axiom.projects import Iteration, Message, Project, ProjectStore
+from axiom.preview import preview_key, read_strokes, render_preview
+from axiom.projects import InvalidOperation, Iteration, Message, Project, ProjectStore
 from axiom.sandbox import GeneratorResult, run_generator
 from axiom.svg_check import check_svg
 
 logger = logging.getLogger(__name__)
 
 JobState = Literal["running", "done", "failed", "cancelled"]
-Phase = Literal["starting", "thinking", "writing", "running", "checking", "estimating", "done"]
+Phase = Literal[
+    "starting", "thinking", "writing", "running", "checking", "estimating", "rendering", "done"
+]
 Parent = int | Literal["latest"] | None
 
 MAX_REFERENCED = 3  # other iterations "#n" mentioned in a request that are sent along
@@ -52,6 +55,7 @@ class DesignJob:
     slug: str
     request: str
     model: str | None = None
+    layer: int | None = None  # the one layer the request applies to; None: all layers
     state: JobState = "running"
     phase: Phase = "starting"
     attempt: int = 0
@@ -72,6 +76,7 @@ class DesignJob:
             "slug": self.slug,
             "request": self.request,
             "model": self.model,
+            "layer": self.layer,
             "state": self.state,
             "phase": self.phase,
             "attempt": self.attempt,
@@ -111,11 +116,18 @@ class DesignManager:
     # --- public -------------------------------------------------------------------------
 
     def start(
-        self, slug: str, text: str, parent: Parent = "latest", model: str | None = None
+        self,
+        slug: str,
+        text: str,
+        parent: Parent = "latest",
+        model: str | None = None,
+        layer: int | None = None,
     ) -> DesignJob:
         project = self.store.get(slug)  # 404 before anything else
         if parent not in ("latest", None):
             self.store.iteration(slug, parent)  # type: ignore[arg-type]
+        if layer is not None and layer not in {t.layer for t in project.tools}:
+            raise InvalidOperation(f"layer {layer} has no tool in the project")
         settings = self._settings()
         with self._lock:
             current = self._jobs.get(slug)
@@ -126,6 +138,7 @@ class DesignManager:
                 slug=slug,
                 request=text,
                 model=model,
+                layer=layer,
                 max_attempts=1 + settings.design.max_repairs,
             )
             self._jobs[slug] = job
@@ -221,7 +234,9 @@ class DesignManager:
         history = self.store.conversation(job.slug)[-design.history_messages :]
         if parent == "latest":
             parent = self._latest_ok(job.slug)
-        artist = self.store.add_message(job.slug, "artist", job.request, iteration=parent)
+        artist = self.store.add_message(
+            job.slug, "artist", job.request, iteration=parent, layer=job.layer
+        )
         self._update(job, messages=[*job.messages, artist.id])
 
         messages: list[ChatMessage] = [
@@ -230,7 +245,10 @@ class DesignManager:
             {
                 "role": "user",
                 "content": prompts.turn_message(
-                    persona.artist_name, self._context(job.slug, parent, job.request), job.request
+                    persona.artist_name,
+                    self._context(job.slug, parent, job.request),
+                    job.request,
+                    prompts.layer_note(project, job.layer, parent) if job.layer else "",
                 ),
             },
         ]
@@ -251,7 +269,7 @@ class DesignManager:
                 self._update(job, messages=[*job.messages, message.id])
                 return
             iteration, error = self._make_iteration(
-                job, project, reply, reasoning, base, artist, model, machine
+                job, project, reply, reasoning, base, artist, model, machine, keep_from=parent
             )
             text = reply.text or reply.summary or f"Iteration #{iteration.number}."
             message = self.store.add_message(
@@ -317,8 +335,12 @@ class DesignManager:
         artist: Message,
         model: str,
         machine: ModelInfo,
+        keep_from: int | None = None,
     ) -> tuple[Iteration, str | None]:
-        """Run the script and store the result as an iteration; returns it and its error."""
+        """Run the script and store the result as an iteration; returns it and its error.
+
+        For a one-layer request, every other layer must be exactly as in `keep_from` (the
+        iteration the turn builds on); otherwise the iteration fails and is repaired."""
         assert reply.script is not None
         design = self._settings().design
         self._update(job, phase="running")
@@ -337,12 +359,24 @@ class DesignManager:
             self._update(job, phase="checking")
             checked = check_svg(result.svg, machine)
             check = checked.to_dict()
-            check["warnings"] = [*checked.warnings, *_layer_warnings(result.stats, project)]
+            check["warnings"] = [
+                *checked.warnings,
+                *_layer_warnings(result.stats, project),
+                *self._dropped_layers(job.slug, parent, result.stats),
+            ]
             if not checked.ok:
                 error = "The SVG fails the plotter check: " + "; ".join(checked.errors)
+            elif job.layer is not None and (
+                changes := self._other_layer_changes(job.slug, keep_from, result.svg, job.layer)
+            ):
+                error = _layer_error(job.layer, keep_from, changes)
             elif self._estimate is not None:
                 self._update(job, phase="estimating")
                 estimate = _estimate_dict(self._estimate, result.svg, job.slug)
+        preview = None
+        if error is None and result.svg is not None:
+            self._update(job, phase="rendering")
+            preview = _render(result.svg, project, job.slug)
         stats = dict(result.stats) if result.stats else None
         if result.log.strip():
             stats = {**(stats or {}), "log": result.log[-2000:]}
@@ -352,15 +386,38 @@ class DesignManager:
             svg=result.svg,
             parent=parent,
             summary=reply.summary,
+            prompt=reply.prompt,
             message=artist.id,
             error=error,
             check=check,
             estimate=estimate,
+            preview_png=preview,
+            preview_key=preview_key(project) if preview else None,
             reasoning=reasoning.strip() or None,
             model=model,
             stats=stats,
         )
         return iteration, error
+
+    def _other_layer_changes(
+        self, slug: str, keep_from: int | None, svg: str, layer: int
+    ) -> list[str]:
+        before: dict[int, list[Any]] = {}
+        if keep_from is not None and self.store.iteration(slug, keep_from).has_svg:
+            before = layer_paths(self.store.iteration_file(slug, keep_from, "svg").read_text())
+        return compare_layers(before, layer_paths(svg), layer)
+
+    def _dropped_layers(self, slug: str, parent: int | None, stats: dict[str, Any]) -> list[str]:
+        """Layers the iteration it builds on drew, and this one does not."""
+        if parent is None:
+            return []
+        before = _drawn_layers(self.store.iteration(slug, parent).stats or {})
+        missing = sorted(before - _drawn_layers(stats))
+        return [
+            f"layer {n} of #{parent} is gone: this iteration does not draw it "
+            f"(ask to keep it, or to remove it on purpose)"
+            for n in missing
+        ]
 
     # --- context ------------------------------------------------------------------------
 
@@ -396,6 +453,53 @@ class DesignManager:
         return parts
 
 
+def layer_paths(svg: str) -> dict[int, list[Any]]:
+    """Each layer's paths (as point lists), in drawing order."""
+    layers: dict[int, list[Any]] = {}
+    for stroke in read_strokes(svg)[2]:
+        layers.setdefault(stroke.layer, []).append(stroke.points)
+    return layers
+
+
+def compare_layers(
+    before: dict[int, list[Any]], after: dict[int, list[Any]], layer: int
+) -> list[str]:
+    """What changed outside `layer`: one line per changed, missing or added layer."""
+    changes = []
+    for n in sorted((set(before) | set(after)) - {layer}):
+        old, new = before.get(n, []), after.get(n, [])
+        if old == new:
+            continue
+        if not new:
+            changes.append(f"layer {n} is gone")
+        elif not old:
+            changes.append(f"layer {n} was added ({len(new)} paths)")
+        else:
+            remaining = list(new)
+            kept = 0
+            for path in old:
+                if path in remaining:
+                    remaining.remove(path)
+                    kept += 1
+            changes.append(
+                f"layer {n} changed: {len(old) - kept} of its {len(old)} paths differ"
+                + (f", {len(new) - kept} new" if len(new) > kept else "")
+            )
+    return changes
+
+
+def _layer_error(layer: int, keep_from: int | None, changes: list[str]) -> str:
+    source = f"as in #{keep_from}" if keep_from is not None else "empty"
+    return (
+        f"The request is for layer {layer} only, but " + "; ".join(changes) + ". "
+        f"Keep every other layer exactly {source}: the same code, the same random values."
+    )
+
+
+def _drawn_layers(stats: dict[str, Any]) -> set[int]:
+    return {int(layer["layer"]) for layer in stats.get("layers", []) if layer.get("paths")}
+
+
 def _layer_warnings(stats: dict[str, Any], project: Project) -> list[str]:
     tools = {t.layer for t in project.tools}
     used = [int(layer["layer"]) for layer in stats.get("layers", []) if layer.get("paths")]
@@ -413,12 +517,23 @@ def _history(messages: list[Message]) -> list[ChatMessage]:
         if message.iteration is not None and message.role == "robot":
             text = f"[iteration #{message.iteration}] {text}"
         if message.role == "artist":
+            if message.layer is not None:
+                text = f"[layer {message.layer} only] {text}"
             out.append({"role": "user", "content": text})
         elif message.role == "robot":
             out.append({"role": "assistant", "content": text})
         else:
             out.append({"role": "user", "content": f"(note from the app) {text}"})
     return out
+
+
+def _render(svg: str, project: Project, slug: str) -> bytes | None:
+    """The preview; a failing render never fails the iteration (it is retried on view)."""
+    try:
+        return render_preview(svg, project)
+    except Exception:
+        logger.exception("preview failed for %s", slug)
+        return None
 
 
 def _estimate_dict(

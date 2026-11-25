@@ -1,7 +1,8 @@
 <script lang="ts">
   /**
-   * Shows a plot SVG on a paper-coloured page, with its tool colours and widths, panning
-   * (drag), zooming (wheel, buttons) and per-layer visibility.
+   * Shows an iteration: its preview (the server's simulated render: tools, surface) or its
+   * lines (the plot SVG with its tool colours and widths, per-layer visibility), with panning
+   * (drag) and zooming (wheel, buttons).
    *
    * The SVG may be LLM-generated, so it is never put into the page's DOM: it is parsed
    * (inert, DOMParser), hidden layers are removed, and the result is shown through <img>,
@@ -9,9 +10,40 @@
    */
   let {
     url,
+    previewUrl = null,
     surface = 'paper',
     emptyText = 'No drawing yet.',
-  }: { url: string | null; surface?: string; emptyText?: string } = $props()
+  }: { url: string | null; previewUrl?: string | null; surface?: string; emptyText?: string } =
+    $props()
+
+  const VIEW_KEY = 'axiom.design.view'
+  const PREVIEW_PX = 1600 // the long side of a server preview
+
+  function storedView(): 'preview' | 'lines' {
+    try {
+      return localStorage.getItem(VIEW_KEY) === 'lines' ? 'lines' : 'preview'
+    } catch {
+      return 'preview'
+    }
+  }
+
+  let view = $state<'preview' | 'lines'>(storedView())
+  let previewFailed = $state(false)
+  const showPreview = $derived(view === 'preview' && !!previewUrl && !previewFailed)
+
+  function setView(next: 'preview' | 'lines') {
+    view = next
+    try {
+      localStorage.setItem(VIEW_KEY, next)
+    } catch {
+      // private mode: not remembered
+    }
+  }
+
+  $effect(() => {
+    void previewUrl
+    previewFailed = false
+  })
 
   interface LayerInfo {
     id: string
@@ -107,14 +139,14 @@
   const imageUrl = $derived.by(() => {
     if (!svgText) return null
     let text = svgText
-    if (Object.values(hidden).some(Boolean)) {
-      const doc = parse(svgText)
-      if (doc) {
-        for (const g of layerGroups(doc)) {
-          if (hidden[g.getAttribute('id') ?? '']) g.remove()
-        }
-        text = new XMLSerializer().serializeToString(doc)
+    const doc = parse(svgText)
+    if (doc) {
+      for (const g of layerGroups(doc)) {
+        if (hidden[g.getAttribute('id') ?? '']) g.remove()
+        // Layers blend like ink: a later layer darkens, never covers, the ones below.
+        else g.setAttribute('style', `${g.getAttribute('style') ?? ''};mix-blend-mode:multiply`)
       }
+      text = new XMLSerializer().serializeToString(doc)
     }
     return URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }))
   })
@@ -200,6 +232,15 @@
   >
     {#if error}
       <p class="msg error center">Cannot show the SVG: {error}</p>
+    {:else if showPreview && svgText}
+      <img
+        src={previewUrl}
+        alt=""
+        draggable="false"
+        onerror={() => (previewFailed = true)}
+        style="width: {fit.w * zoom}px; height: {fit.h * zoom}px;
+          transform: translate(-50%, -50%) translate({panX}px, {panY}px);"
+      />
     {:else if imageUrl}
       <img
         src={imageUrl}
@@ -222,7 +263,20 @@
       <button onclick={reset} title="Fit the page (0)">Fit</button>
       {#if pageMm}<span class="small muted">{pageMm.w} × {pageMm.h} mm · {pxPerMm.toFixed(1)} px/mm</span>{/if}
     </div>
-    {#if layers.length > 1}
+    {#if previewUrl}
+      <div class="views" role="group" aria-label="View">
+        <button class:active={view === 'preview'} onclick={() => setView('preview')}
+          title="Simulated render with the project's tools and surface">Preview</button>
+        <button class:active={view === 'lines'} onclick={() => setView('lines')}
+          title="The plot lines, sharp at any zoom, with layer toggles">Lines</button>
+      </div>
+      {#if previewFailed && view === 'preview'}
+        <span class="small muted">No preview for this drawing: showing the lines.</span>
+      {:else if showPreview && pageMm && fit.w * zoom * devicePixelRatio > PREVIEW_PX * 1.5}
+        <span class="small muted">Zoomed past the preview's detail: Lines stays sharp.</span>
+      {/if}
+    {/if}
+    {#if layers.length > 1 && !showPreview}
       <div class="layers">
         {#each layers as layer (layer.id)}
           <label class="small">
@@ -287,6 +341,30 @@
     flex-wrap: wrap;
     gap: 0.5rem 1.5rem;
     align-items: center;
+  }
+
+  .views {
+    display: flex;
+  }
+
+  .views button {
+    padding: 0.2rem 0.7rem;
+    border-radius: 0;
+  }
+
+  .views button:first-child {
+    border-radius: 6px 0 0 6px;
+  }
+
+  .views button:last-child {
+    border-radius: 0 6px 6px 0;
+    border-left: none;
+  }
+
+  .views button.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: white;
   }
 
   .zoom,

@@ -50,6 +50,8 @@ class DesignRequest(BaseModel):
     # "latest" = the newest working iteration; null = a fresh start; or an iteration number.
     parent: int | Literal["latest"] | None = "latest"
     model: str | None = Field(default=None, max_length=300)
+    # The one layer the request applies to (the others must stay as they are); null = all.
+    layer: int | None = Field(default=None, ge=1, le=99)
 
 
 IDLE = {"state": "idle"}
@@ -59,7 +61,7 @@ IDLE = {"state": "idle"}
 def start_turn(slug: str, body: DesignRequest, design: Design) -> dict[str, Any]:
     if isinstance(body.parent, int) and body.parent < 1:
         raise HTTPException(status_code=422, detail="parent must be an iteration number")
-    return design.start(slug, body.text, body.parent, body.model).snapshot()
+    return design.start(slug, body.text, body.parent, body.model, body.layer).snapshot()
 
 
 @router.get("/projects/{slug}/design")

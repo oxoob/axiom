@@ -29,6 +29,7 @@
     running: 'Running the generator…',
     checking: 'Checking the SVG…',
     estimating: 'Estimating the plot…',
+    rendering: 'Rendering the preview…',
     done: 'Done',
   }
 
@@ -129,6 +130,27 @@
     })
   })
 
+  /**
+   * Keeps a growing text box scrolled to its end (like tail -f), until the reader scrolls
+   * up; scrolling back to the end follows again.
+   */
+  function tail(node: HTMLElement, _content: unknown) {
+    let follow = true
+    const onScroll = () => {
+      follow = node.scrollTop + node.clientHeight >= node.scrollHeight - 24
+    }
+    node.addEventListener('scroll', onScroll, { passive: true })
+    node.scrollTop = node.scrollHeight
+    return {
+      update() {
+        if (follow) node.scrollTop = node.scrollHeight
+      },
+      destroy() {
+        node.removeEventListener('scroll', onScroll)
+      },
+    }
+  }
+
   function scrollChat() {
     requestAnimationFrame(() => chat?.scrollTo({ top: chat.scrollHeight }))
   }
@@ -165,7 +187,7 @@
     if (!request || running) return
     notice = null
     try {
-      job = await design.start(slug, request, parent, model)
+      job = await design.start(slug, request, parent, model, layer)
       text = ''
       parent = 'latest'
       await load()
@@ -194,6 +216,34 @@
     return p === null ? 'fresh' : String(p)
   }
 
+  let copied = $state(false)
+  let composeBox: HTMLTextAreaElement | undefined = $state()
+
+  async function copyPrompt(prompt: string) {
+    try {
+      await navigator.clipboard.writeText(prompt)
+      copied = true
+      setTimeout(() => (copied = false), 1500)
+    } catch {
+      useAsRequest(prompt) // no clipboard access: put it in the message box instead
+    }
+  }
+
+  /** Put the prompt in the message box as a fresh start: does it make the same result? */
+  function useAsRequest(prompt: string) {
+    text = prompt
+    parent = null
+    composeBox?.focus()
+  }
+
+  // The layer a request applies to (null: all layers). It stays chosen between requests:
+  // work on one layer usually takes several iterations.
+  let layer = $state<number | null>(null)
+  const layerTools = $derived(project ? [...project.tools].sort((a, b) => a.layer - b.layer) : [])
+  $effect(() => {
+    if (layer != null && !layerTools.some((t) => t.layer === layer)) layer = null
+  })
+
   function setParent(value: string) {
     parent = value === 'fresh' ? null : value === 'latest' ? 'latest' : Number(value)
   }
@@ -214,6 +264,15 @@
       notice = { kind: 'ok', text: `Iteration #${it.number} is now the final artwork.` }
     } catch (e) {
       notice = { kind: 'error', text: `Make final: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  async function unfinalize() {
+    try {
+      project = await projects.unfinalize(slug)
+      notice = { kind: 'ok', text: 'The project has no final artwork any more; its iterations are unchanged.' }
+    } catch (e) {
+      notice = { kind: 'error', text: `Unmake final: ${e instanceof Error ? e.message : String(e)}` }
     }
   }
 
@@ -265,6 +324,7 @@
           <div class="bubble {m.role}">
             {#if m.role !== 'system'}<span class="who">{m.role === 'artist' ? persona.artist : robot}</span>{/if}
             <span class="text">{m.text}</span>
+            {#if m.layer != null}<span class="badge layer-badge">layer {m.layer} only</span>{/if}
             {#if m.iteration != null}
               <button class="chip" class:active={selected === m.iteration} onclick={() => (selected = m.iteration)}>
                 {m.role === 'artist' ? `on #${m.iteration}` : `#${m.iteration}`}
@@ -282,16 +342,17 @@
             {#if job.reasoning}
               <details class="reasoning">
                 <summary class="small muted">Thinking</summary>
-                <pre>{job.reasoning}</pre>
+                <pre use:tail={job.reasoning}>{job.reasoning}</pre>
               </details>
             {/if}
-            {#if job.reply}<pre class="stream">{job.reply}</pre>{/if}
+            {#if job.reply}<pre class="stream" use:tail={job.reply}>{job.reply}</pre>{/if}
           </div>
         {/if}
       </div>
 
       <div class="compose">
         <textarea
+          bind:this={composeBox}
           bind:value={text}
           onkeydown={onKey}
           rows="3"
@@ -309,6 +370,21 @@
               {/each}
             </select>
           </label>
+          {#if layerTools.length > 1}
+            <label class="small" title="One layer: only that layer may change; the app checks that every other layer stays exactly as it is, and has the model repair it otherwise">
+              <span class="muted">Applies to</span>
+              <select value={layer == null ? 'all' : String(layer)} disabled={running}
+                onchange={(e) => (layer = e.currentTarget.value === 'all' ? null : Number(e.currentTarget.value))}>
+                <option value="all">all layers</option>
+                {#each layerTools as t (t.layer)}
+                  <option value={String(t.layer)}>layer {t.layer}: {t.name || t.kind}</option>
+                {/each}
+              </select>
+              {#if layer != null}
+                <span class="swatch" style="background: {layerTools.find((t) => t.layer === layer)?.color}"></span>
+              {/if}
+            </label>
+          {/if}
           {#if running}
             <button class="danger" onclick={stop}>Stop</button>
           {:else}
@@ -327,6 +403,7 @@
       </h3>
       <SvgViewer
         url={current?.has_svg ? projectUrls.iterationSvg(slug, current.number) : null}
+        previewUrl={current?.has_svg && current.status === 'ok' ? projectUrls.iterationPreview(slug, current.number) : null}
         surface={project.surface}
         emptyText={current ? 'The generator failed: no drawing.' : 'No drawing yet: send The Robot a request.'}
       />
@@ -341,6 +418,17 @@
             · {formatDate(current.created)}{#if current.model} · {current.model}{/if}
           </p>
           {#if current.error}<pre class="msg error small error-text">{current.error}</pre>{/if}
+          {#if current.prompt}
+            <div class="prompt">
+              <p class="small"><span class="muted">Prompt for this result:</span> {current.prompt}</p>
+              <div class="buttons">
+                <button class="small-button" onclick={() => copyPrompt(current.prompt!)}>{copied ? 'Copied' : 'Copy'}</button>
+                <button class="small-button" onclick={() => useAsRequest(current.prompt!)} disabled={running}
+                  title="Put it in the message box as a fresh start, to see whether it makes the same result"
+                  >Try from scratch</button>
+              </div>
+            </div>
+          {/if}
           {#if current.estimate}
             <p class="small">
               Plot: {formatDuration(current.estimate.time_s)} · {formatLength(current.estimate.pendown_mm)} drawing ·
@@ -361,7 +449,11 @@
               title="The next message builds on this iteration">Continue from #{current.number}</button>
             {#if current.has_svg && current.status === 'ok'}
               <button onclick={() => plot(current)} disabled={!current.check?.ok}>Plot</button>
-              <button onclick={() => finalize(current)} disabled={project.final_iteration === current.number}>Make final</button>
+              {#if project.final_iteration === current.number}
+                <button onclick={unfinalize} title="The project gets no final artwork (final.svg and the thumbnail go); the iteration stays">Unmake final</button>
+              {:else}
+                <button onclick={() => finalize(current)} title="Make this iteration the project's finished artwork: its SVG becomes the final plot file (final.svg) and its preview the project's thumbnail. Iterations are kept; you can change or undo this any time.">Make final</button>
+              {/if}
               <a class="button" href={projectUrls.iterationSvg(slug, current.number)} target="_blank" rel="noopener">SVG</a>
             {/if}
             <button onclick={() => (panel = panel === 'generator' ? null : 'generator')}
@@ -558,6 +650,18 @@
     max-width: 16rem;
   }
 
+  .swatch {
+    display: inline-block;
+    width: 0.8rem;
+    height: 0.8rem;
+    border-radius: 2px;
+    border: 1px solid var(--line);
+  }
+
+  .layer-badge {
+    margin-left: 0.3rem;
+  }
+
   .details {
     margin-top: 0.5rem;
   }
@@ -568,6 +672,21 @@
 
   .summary {
     font-weight: 500;
+  }
+
+  .prompt {
+    border-left: 3px solid var(--accent);
+    padding: 0.3rem 0 0.3rem 0.7rem;
+    margin: 0.5rem 0;
+  }
+
+  .prompt p {
+    margin: 0 0 0.35rem;
+  }
+
+  .small-button {
+    padding: 0.15rem 0.6rem;
+    font-size: 0.8rem;
   }
 
   .error-text {

@@ -78,6 +78,12 @@ def test_design_parent_validation_and_missing_project(client: TestClient, slug: 
     assert response.status_code == 422
     assert client.post("/api/projects/nope/design", json={"text": "x"}).status_code == 404
     assert client.post(f"/api/projects/{slug}/design", json={"text": ""}).status_code == 422
+    no_tool = client.post(f"/api/projects/{slug}/design", json={"text": "x", "layer": 7})
+    assert no_tool.status_code == 409 and "layer 7 has no tool" in no_tool.json()["detail"]
+    assert (
+        client.post(f"/api/projects/{slug}/design", json={"text": "x", "layer": 0}).status_code
+        == 422
+    )
 
 
 def test_design_events_stream(client: TestClient, slug: str) -> None:

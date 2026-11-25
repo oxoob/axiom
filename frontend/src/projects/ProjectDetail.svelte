@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    CARD_PX,
     formatDate,
     formatDuration,
     formatLength,
@@ -54,6 +55,13 @@
     run('Make final', async () => {
       project = await projects.finalize(slug, it.number)
       notice = { kind: 'ok', text: `Iteration ${it.number} is now the final artwork.` }
+    })
+  }
+
+  function unfinalize() {
+    run('Unmake final', async () => {
+      project = await projects.unfinalize(slug)
+      notice = { kind: 'ok', text: 'The project has no final artwork any more; its iterations are unchanged.' }
     })
   }
 
@@ -120,7 +128,7 @@
             <li id="iteration-{it.number}" class="iteration" class:final>
               <div class="thumb">
                 {#if it.has_svg}
-                  <img src={projectUrls.iterationSvg(slug, it.number)} alt="Iteration {it.number}" loading="lazy" />
+                  <img src={projectUrls.iterationPreview(slug, it.number, CARD_PX)} alt="Iteration {it.number}" loading="lazy" />
                 {:else}
                   <span class="muted small">no SVG</span>
                 {/if}
@@ -155,7 +163,11 @@
                 <div class="buttons">
                   {#if it.has_svg}
                     <button onclick={() => plot(it)} disabled={busy || !it.check?.ok || it.status !== 'ok'}>Plot</button>
-                    <button onclick={() => finalize(it)} disabled={busy || final || it.status !== 'ok'}>Make final</button>
+                    {#if final}
+                      <button onclick={unfinalize} disabled={busy} title="The project gets no final artwork (final.svg and the thumbnail go); the iteration stays">Unmake final</button>
+                    {:else}
+                      <button onclick={() => finalize(it)} disabled={busy || it.status !== 'ok'} title="Make this iteration the project's finished artwork: its SVG becomes the final plot file (final.svg) and its preview the project's thumbnail. Iterations are kept; you can change or undo this any time.">Make final</button>
+                    {/if}
                     <a class="button" href={projectUrls.iterationSvg(slug, it.number)} target="_blank" rel="noopener">SVG</a>
                   {/if}
                   <a class="button" href={projectUrls.iterationGenerator(slug, it.number)} target="_blank" rel="noopener">Generator</a>
@@ -174,11 +186,13 @@
       <section class="card">
         <h3>Final artwork</h3>
         {#if project.has_final && project.final_iteration != null}
-          <img class="final-art" src={project.has_thumbnail ? projectUrls.thumbnail(slug) : projectUrls.finalSvg(slug)}
+          <img class="final-art" src={projectUrls.thumbnail(slug)}
             alt="Final artwork" />
           <p class="muted small">Iteration #{project.final_iteration} · {formatDate(project.finalized)}</p>
+          <p class="muted small">The finished artwork: its SVG is the project's final plot file and its preview the project's thumbnail.</p>
+          <button onclick={unfinalize} disabled={busy}>Unmake final</button>
         {:else}
-          <p class="muted small">Not finalized yet. Use “Make final” on an iteration.</p>
+          <p class="muted small">Not finalized yet. “Make final” on an iteration marks it as the finished artwork: its SVG becomes the final plot file and its preview the project's thumbnail. It can be changed or undone.</p>
         {/if}
       </section>
 

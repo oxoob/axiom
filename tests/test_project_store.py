@@ -215,8 +215,22 @@ def test_previews_and_finalize(store: ProjectStore) -> None:
         store.finalize("rose-curves", 3)
 
     store.set_preview("rose-curves", 2, b"\x89PNG two")
+    assert store.final_file("rose-curves", "thumbnail").read_bytes() == b"\x89PNG two"  # in step
     assert store.iteration("rose-curves", 2).has_preview
     assert store.list_projects()[0].final_iteration == 2
+
+
+def test_unfinalize_keeps_the_iterations(store: ProjectStore) -> None:
+    store.create(spec())
+    store.add_iteration("rose-curves", generator="g1", svg=SVG, preview_png=b"\x89PNG")
+    store.finalize("rose-curves", 1)
+    project = store.unfinalize("rose-curves")
+    assert (project.final_iteration, project.finalized) == (None, None)
+    for kind in ("svg", "thumbnail"):
+        with pytest.raises(ProjectNotFound):
+            store.final_file("rose-curves", kind)  # type: ignore[arg-type]
+    assert store.iteration("rose-curves", 1).has_svg
+    assert store.unfinalize("rose-curves").final_iteration is None  # again: no error
 
 
 def test_summary_cover_fields(store: ProjectStore) -> None:

@@ -116,6 +116,7 @@ class Message(_Model):
     text: str = Field(max_length=200_000)
     iteration: int | None = None  # iteration this message produced or refers to
     model: str | None = None  # LLM model that wrote a robot message
+    layer: int | None = None  # an artist request for one layer only (None: all layers)
 
 
 class Iteration(_Model):
@@ -125,6 +126,7 @@ class Iteration(_Model):
     parent: int | None = None  # iteration this one was based on (None for a fresh start)
     created: datetime
     summary: str = ""  # short description of what changed
+    prompt: str | None = None  # The Robot's request that would make this iteration from scratch
     message: int | None = None  # conversation message that produced this iteration
     # error: the generator failed, or its SVG failed the plotter check (the SVG is then kept)
     status: Literal["ok", "error"] = "ok"
@@ -133,6 +135,7 @@ class Iteration(_Model):
     estimate: dict[str, Any] | None = None  # plot estimate at creation time
     has_svg: bool = False
     has_preview: bool = False
+    preview_key: str | None = None  # what the preview was rendered from (page, tools)
     has_reasoning: bool = False  # reasoning.txt: the LLM's thinking for this attempt
     model: str | None = None  # LLM model that wrote the generator
     stats: dict[str, Any] | None = None  # drawing statistics from the generator run

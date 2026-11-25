@@ -115,7 +115,14 @@ def test_iterations_and_files(client: TestClient, slug: str) -> None:
     generator = client.get(f"{url}/1/generator.py")
     assert generator.headers["content-type"].startswith("text/plain")
     assert generator.text == "print('rose')"
-    assert client.get(f"{url}/1/preview.png").status_code == 404
+    preview = client.get(f"{url}/1/preview.png")  # rendered on first request
+    assert preview.status_code == 200 and preview.content.startswith(b"\x89PNG")
+    assert preview.headers["cache-control"] == "no-cache"
+    assert client.get(url + "/1").json()["has_preview"] is True
+    small = client.get(f"{url}/1/preview.png", params={"width": 64})
+    assert small.content.startswith(b"\x89PNG") and len(small.content) < len(preview.content)
+    assert client.get(f"{url}/1/preview.png", params={"width": 8}).status_code == 422
+    assert client.get(f"{url}/3/preview.png").status_code == 404  # failed: no SVG
     assert client.get(f"{url}/3/out.svg").status_code == 404
     assert [i["number"] for i in client.get(url).json()] == [1, 2, 3]
 
@@ -129,7 +136,16 @@ def test_finalize_and_delete(client: TestClient, slug: str) -> None:
     assert final["final_iteration"] == 1
     assert final["has_final"] is True
     assert client.get(f"/api/projects/{slug}/final.svg").text == SVG
-    assert client.get(f"/api/projects/{slug}/thumbnail.png").status_code == 404
+    thumbnail = client.get(f"/api/projects/{slug}/thumbnail.png")  # the final's preview
+    assert thumbnail.status_code == 200 and thumbnail.content.startswith(b"\x89PNG")
+    assert client.get(f"/api/projects/{slug}").json()["has_thumbnail"] is True
+    undone = client.delete(f"/api/projects/{slug}/finalize").json()
+    assert (undone["final_iteration"], undone["has_final"], undone["has_thumbnail"]) == (
+        None,
+        False,
+        False,
+    )
+    assert client.get(f"/api/projects/{slug}/final.svg").status_code == 404
     finalize_failed = client.post(f"/api/projects/{slug}/finalize", json={"iteration": 2})
     assert finalize_failed.status_code == 409
 

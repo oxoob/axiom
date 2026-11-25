@@ -6,11 +6,19 @@ import pytest
 
 from axiom.config import ModelSettings, load_settings
 from axiom.design import DesignBusy, DesignManager, parse_reply
+from axiom.design.loop import compare_layers
 from axiom.design.prompts import system_prompt
 from axiom.llm import Chunk, FakeClient, LLMError
 from axiom.plotter import Estimate
 from axiom.plotter.models import model_info
-from axiom.projects import PageSize, ProjectCreate, ProjectStore, Tool
+from axiom.projects import (
+    InvalidOperation,
+    PageSize,
+    ProjectCreate,
+    ProjectStore,
+    ProjectUpdate,
+    Tool,
+)
 
 SCRIPT = "from axiom.draw import *\n\ndef generate(d):\n    d.circle(50, 50, 20)\n"
 
@@ -32,6 +40,20 @@ def test_parse_reply_markdown_summary_and_untagged_fence() -> None:
     assert reply.summary == "two circles"
     assert reply.script == SCRIPT
     assert reply.text == ""
+
+
+def test_parse_reply_prompt_line_wraps_until_a_blank_line() -> None:
+    reply = parse_reply(
+        "Read 'offset' as inset.\nSummary: inset squares\n**Prompt:** A 5 by 5 grid of squares,\n"
+        "36 mm pitch; inside each, a square 10% smaller.\n\n```python\n" + SCRIPT + "```"
+    )
+    assert (
+        reply.prompt == "A 5 by 5 grid of squares, 36 mm pitch; inside each, a square 10% smaller."
+    )
+    assert (reply.summary, reply.text) == ("inset squares", "Read 'offset' as inset.")
+    before = parse_reply('Prompt: "Two circles."\nSummary: two\n```python\n' + SCRIPT + "```")
+    assert (before.prompt, before.summary) == ("Two circles.", "two")
+    assert parse_reply("Summary: x\n```python\n" + SCRIPT + "```").prompt == ""
 
 
 def test_parse_reply_question_has_no_script() -> None:
@@ -127,7 +149,7 @@ def manager(env, client, estimate=None) -> DesignManager:
 
 
 def good(summary: str = "a circle") -> str:
-    return f"Here it is.\nSummary: {summary}\n```python\n{SCRIPT}```"
+    return f"Here it is.\nSummary: {summary}\nPrompt: Draw {summary}.\n```python\n{SCRIPT}```"
 
 
 BROKEN = "Oops.\nSummary: broken\n```python\ndef generate(d):\n    d.circle(1, 1, radius)\n```"
@@ -149,6 +171,7 @@ def test_turn_creates_an_iteration(env) -> None:
     assert iteration.status == "ok"
     assert iteration.parent is None
     assert iteration.summary == "a circle"
+    assert iteration.prompt == "Draw a circle."
     assert iteration.model == "scripted-model"
     assert iteration.check and iteration.check["ok"]
     assert iteration.estimate == {"time_s": 10, "total_mm": 120, "pendown_mm": 100, "pen_lifts": 2}
@@ -156,6 +179,8 @@ def test_turn_creates_an_iteration(env) -> None:
     assert store.iteration_file("demo", 1, "generator").read_text() == SCRIPT
     assert iteration.has_reasoning
     assert store.iteration_file("demo", 1, "reasoning").read_text() == "thinking"
+    assert iteration.has_preview and iteration.preview_key  # rendered in the loop
+    assert store.iteration_file("demo", 1, "preview").read_bytes().startswith(b"\x89PNG")
     messages = store.conversation("demo")
     assert [(m.role, m.iteration) for m in messages] == [("artist", None), ("robot", 1)]
     assert messages[1].text == "Here it is."
@@ -246,6 +271,7 @@ def test_svg_check_failure_counts_as_failure(env) -> None:
     assert job.iterations == [1, 2]
     first = store.iteration("demo", 1)
     assert first.status == "error" and first.has_svg
+    assert not first.has_preview  # only working iterations get one in the loop
     assert "plotter check" in (first.error or "")
 
 
@@ -280,6 +306,70 @@ def test_layers_without_a_tool_are_reported(env) -> None:
     assert check and check["ok"]
     assert check["warnings"] == [
         "layer 2 has no tool in the project (it is drawn in black, 0.5 mm)"
+    ]
+
+
+def test_a_follow_up_that_drops_a_layer_is_reported(env) -> None:
+    _, store = env
+    only_two = (
+        "Two.\nSummary: two\n```python\ndef generate(d):\n    d.layer(2).line(1, 1, 9, 9)\n```"
+    )
+    run_turn(manager(env, Scripted(good(), only_two)), "a circle")
+    run_turn(manager(env, Scripted(only_two)), "lines on layer 2")
+    warnings = (store.iteration("demo", 2).check or {})["warnings"]
+    assert "layer 1 of #1 is gone: this iteration does not draw it" in " ".join(warnings)
+
+
+def script_reply(body: str, summary: str = "s") -> str:
+    code = "from axiom.draw import *\n\ndef generate(d):\n" + body
+    return f"Done.\nSummary: {summary}\n```python\n{code}```"
+
+
+CIRCLE = "    d.circle(50, 50, 20)\n"
+RED_LINE = "    d.layer(2).line(10, 10, 90, 90)\n"
+
+
+def test_one_layer_request_keeps_the_other_layers_or_is_repaired(env) -> None:
+    _, store = env
+    store.update("demo", ProjectUpdate(tools=[Tool(layer=1), Tool(layer=2, color="#ff0000")]))
+    run_turn(manager(env, Scripted(script_reply(CIRCLE))), "a circle")
+    # layer 2 only: the first answer loses the circle on layer 1, the repair keeps it
+    client = Scripted(script_reply(RED_LINE), script_reply(CIRCLE + RED_LINE))
+    m = manager(env, client)
+    job = m.start("demo", "a red diagonal", "latest", layer=2)
+    assert m.wait("demo", 30)
+    assert job.snapshot()["layer"] == 2
+    assert job.iterations == [2, 3]
+    failed, fixed = store.iteration("demo", 2), store.iteration("demo", 3)
+    assert failed.status == "error"
+    assert "The request is for layer 2 only, but layer 1 is gone" in (failed.error or "")
+    assert "exactly as in #1" in (failed.error or "")
+    assert fixed.status == "ok" and fixed.parent == 2
+    turn = next(m["content"] for m in client.requests[0] if "Request:" in m["content"])
+    assert "This request applies to layer 2 (pen, 0.5 mm, #ff0000) only." in turn
+    assert "Keep every other layer exactly as iteration #1 draws it." in turn
+    artist = [msg for msg in store.conversation("demo") if msg.role == "artist"][-1]
+    assert artist.layer == 2
+    # the next turn's history marks it
+    run_turn(manager(env, later := Scripted(script_reply(CIRCLE + RED_LINE))), "again")
+    assert any("[layer 2 only] a red diagonal" in m["content"] for m in later.requests[0])
+
+
+def test_one_layer_request_needs_a_tool_for_that_layer(env) -> None:
+    with pytest.raises(InvalidOperation):
+        manager(env, Scripted()).start("demo", "x", "latest", layer=3)
+
+
+def test_compare_layers() -> None:
+    a, b, c = [(0, 0), (1, 1)], [(2, 2), (3, 3)], [(4, 4), (5, 5)]
+    before = {1: [a, b], 2: [c]}
+    assert compare_layers(before, {1: [a, b], 2: []}, 2) == []
+    assert compare_layers(before, {1: [a, c], 2: [c]}, 2) == [
+        "layer 1 changed: 1 of its 2 paths differ, 1 new"
+    ]
+    assert compare_layers(before, {2: [c], 3: [a]}, 2) == [
+        "layer 1 is gone",
+        "layer 3 was added (1 paths)",
     ]
 
 
