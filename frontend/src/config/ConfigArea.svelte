@@ -270,9 +270,9 @@
       <label class="field">
         <span>macOS sandbox around the generator</span>
         <select bind:value={designSettings.os_sandbox}>
+          <option value="required">required: refuse to run without it (recommended)</option>
           <option value="auto">auto: use it when available</option>
-          <option value="required">required: refuse to run without it</option>
-          <option value="off">off</option>
+          <option value="off">off: only for debugging, LLM code runs unconfined</option>
         </select>
       </label>
       <label class="field">

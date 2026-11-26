@@ -37,6 +37,9 @@
     special_areas: [],
     notes: '',
   })
+  // Each area's name as tools know it (same order as form.special_areas): renaming an area
+  // renames it in the tools' paint wells too.
+  let areaNames: string[] = []
   let preset = $state('A4')
   let landscape = $state(false)
   let machine = $state<Machine | null>(null)
@@ -73,6 +76,7 @@
           special_areas: p.special_areas.map((a) => ({ ...a })),
           notes: p.notes,
         }
+        areaNames = p.special_areas.map((a) => a.name)
         detectPreset()
         loading = false
       })
@@ -119,10 +123,22 @@
   function addArea() {
     const area: SpecialArea = { name: '', kind: 'paint', x_mm: null, y_mm: null, dip_depth: null }
     form.special_areas.push(area)
+    areaNames.push('')
   }
 
   function removeArea(index: number) {
     form.special_areas.splice(index, 1)
+    areaNames.splice(index, 1)
+  }
+
+  /** An area's name was changed: tools that reload from it follow the new name. */
+  function renameArea(index: number) {
+    const before = areaNames[index]
+    const after = form.special_areas[index].name.trim()
+    if (before && after && before !== after) {
+      for (const tool of form.tools) if (tool.paint_area === before) tool.paint_area = after
+    }
+    areaNames[index] = after
   }
 
   function cleaned(): ProjectInput {
@@ -285,7 +301,8 @@
         <div class="row">
           <label class="field grow">
             <span>Name</span>
-            <input bind:value={area.name} maxlength="60" placeholder="e.g. ultramarine well" />
+            <input bind:value={area.name} onchange={() => renameArea(i)} maxlength="60"
+              placeholder="e.g. ultramarine well" />
           </label>
           <label class="field">
             <span>Kind</span>

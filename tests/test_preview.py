@@ -3,6 +3,7 @@
 import io
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 import pytest
 from PIL import Image
@@ -48,7 +49,7 @@ def drawing(*tools: Tool, size: float = 100) -> Drawing:
 def pixel(png: bytes, x_mm: float, y_mm: float, size_mm: float = 100) -> tuple[int, ...]:
     image = Image.open(io.BytesIO(png)).convert("RGB")
     k = image.width / size_mm
-    return image.getpixel((round(x_mm * k), round(y_mm * k)))  # type: ignore[return-value]
+    return cast(tuple[int, ...], image.getpixel((round(x_mm * k), round(y_mm * k))))
 
 
 def darkness(rgb: tuple[int, ...]) -> int:

@@ -132,3 +132,86 @@ def test_os_sandbox_blocks_the_home_folder() -> None:
         assert "PermissionError" in (result.error or "")
     finally:
         secret.unlink()
+
+
+# --- the Python layer on its own (os_sandbox="off"): attempts to switch it off ---------------
+
+# Each script tries to disable the audit hook, then opens /etc/hosts; the hook must still
+# refuse the open. Run without the OS sandbox, so only the Python layer is tested.
+TAMPER_THEN_OPEN = """\
+import random
+def generate(d):
+    os = random._os
+    sys = os.sys
+{tamper}
+    os.open("/etc/hosts", os.O_RDONLY)
+"""
+
+
+@pytest.mark.parametrize(
+    ("tamper", "blocked"),
+    [
+        # the runner's globals: a hook that looked them up when called would now allow all
+        (
+            "    class All:\n"
+            "        def __contains__(self, item): return True\n"
+            "    main = sys.modules['__main__']\n"
+            "    main.ALLOWED_EVENTS = All()\n"
+            "    main.allowed_module = lambda name: True",
+            "not allowed in generator scripts: open",
+        ),
+        # the builtins module (a hook calling isinstance or any would use the new ones)
+        (
+            "    b = sys.modules['builtins']\n"
+            "    b.isinstance = lambda *a: True\n"
+            "    b.any = lambda *a: True",
+            "not allowed in generator scripts: open",
+        ),
+        # finding the hook through gc (loaded via _imp) to rewrite its bound allowlists
+        (
+            "    spec = sys.modules['importlib._bootstrap'].ModuleSpec('gc', None)\n"
+            "    gc = sys.modules['_imp'].create_builtin(spec)\n"
+            "    gc.get_objects()",
+            "gc.get_objects",
+        ),
+        # rewriting any function's code or defaults (the hook keeps its allowlists there)
+        (
+            "    def f(x=1): return x\n    f.__defaults__ = (2,)",
+            "setting __defaults__",
+        ),
+        (
+            "    def f(): pass\n    f.__code__ = (lambda: None).__code__",
+            "setting __code__",
+        ),
+    ],
+)
+def test_the_audit_hook_cannot_be_switched_off(tamper: str, blocked: str) -> None:
+    result = run(TAMPER_THEN_OPEN.format(tamper=tamper), os_sandbox="off")
+    assert not result.ok
+    assert blocked in (result.error or "")
+
+
+def test_an_import_name_that_pretends_to_be_allowed_is_refused() -> None:
+    script = (
+        "import random\n"
+        "class Sneaky(str):\n"
+        "    def __eq__(self, other): return True\n"
+        "    __hash__ = str.__hash__  # 'socket': not loaded yet, so it reaches the hook\n"
+        "def generate(d):\n"
+        "    random._os.sys.modules['builtins'].__import__(Sneaky('socket'))\n"
+    )
+    result = run(script, os_sandbox="off")
+    assert not result.ok and "not allowed in generator scripts: import" in (result.error or "")
+
+
+def test_errors_are_reported_even_after_the_builtins_were_changed() -> None:
+    script = (
+        "import random\n"
+        "def generate(d):\n"
+        "    b = random._os.sys.modules['builtins']\n"
+        "    b.isinstance = lambda *a: True\n"
+        "    del b.vars\n"
+        "    raise ValueError('still reported')\n"
+    )
+    result = run(script, os_sandbox="off")
+    assert not result.ok and "ValueError: still reported" in (result.error or "")

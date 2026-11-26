@@ -75,3 +75,41 @@ def test_plotter_snapshot_and_plotting_flag(
     assert '"plotting":true' in status.text  # the exact text the deploy scripts look for
     wait_for(lambda: client.get("/api/plotter").json()["state"] == "idle")
     assert client.get("/api/plotter").json()["last_job"]["name"] == "api-test"
+
+
+# --- only this machine's browser tab (axiom.local_only) ---------------------------------------
+
+
+def test_foreign_host_headers_are_refused(client: TestClient) -> None:
+    # DNS rebinding: a page whose own domain now points at 127.0.0.1 sends its name as Host.
+    response = client.get("/api/status", headers={"Host": "evil.example:8904"})
+    assert response.status_code == 421
+    for host in ("localhost:8904", "127.0.0.1:8904", "[::1]:8904", "LOCALHOST"):
+        assert client.get("/api/status", headers={"Host": host}).status_code == 200, host
+
+
+def test_cross_site_changing_requests_are_refused(client: TestClient) -> None:
+    pause = "/api/plot/pause"  # a POST without a body: a "simple" cross-site request
+    local = {"Host": "localhost:8904"}
+    refused = [
+        {"Origin": "https://evil.example"},
+        {"Origin": "null"},
+        {"Origin": "http://localhost:5173"},  # another local port is another site
+        {"Sec-Fetch-Site": "cross-site"},
+    ]
+    for extra in refused:
+        assert client.post(pause, headers={**local, **extra}).status_code == 403, extra
+    # From the app's own page, or from a program (no Origin): handled by the API.
+    for extra in ({"Origin": "http://localhost:8904"}, {"Sec-Fetch-Site": "same-origin"}, {}):
+        assert client.post(pause, headers={**local, **extra}).status_code == 409, extra
+    # Reading is not affected.
+    assert client.get("/api/status", headers={**local, "Origin": "https://x.example"}).is_success
+
+
+def test_local_host_names() -> None:
+    from axiom.local_only import hostname, local_hosts
+
+    assert hostname("[::1]:8904") == "::1" and hostname("Localhost:1") == "localhost"
+    wildcard = local_hosts("0.0.0.0")
+    assert {"localhost", "127.0.0.1", "::1"} <= wildcard and "0.0.0.0" not in wildcard
+    assert "plotter-host.local" in local_hosts("127.0.0.1", ["Plotter-Host.local:8904"])

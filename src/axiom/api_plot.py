@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from axiom.plotter import InvalidState, ManualCommand, PlotManager, PlotOptions
+from axiom.plotter import InvalidState, ManualCommand, PlotCode, PlotManager, PlotOptions
 from axiom.plotter.models import ModelInfo, model_info
 from axiom.projects import ProjectStore
 from axiom.projects.models import Project, ProjectUpdate, SpecialArea
@@ -260,14 +260,16 @@ def goto_area(body: AreaRequest, request: Request, manager: Manager) -> dict[str
     if position is None:
         raise InvalidState("the carriage position is unknown: go home first")
     options = plot_options(request, manager, body.project)
-    manager.manual(ManualCommand.RAISE_PEN, None, options)
+    raised = manager.manual(ManualCommand.RAISE_PEN, None, options)
+    if raised is not PlotCode.OK:  # never move with the brush possibly down
+        return {"code": int(raised), "message": raised.message, "plotter": manager.snapshot()}
     for command, distance in (
         (ManualCommand.WALK_X, area.x_mm - position[0]),
         (ManualCommand.WALK_Y, area.y_mm - position[1]),
     ):
         if abs(distance) >= 0.01:
             code = manager.manual(command, round(distance, 3), options)
-            if code.value != 0:
+            if code is not PlotCode.OK:
                 return {"code": int(code), "message": code.message, "plotter": manager.snapshot()}
     return {"code": 0, "message": "ok", "plotter": manager.snapshot()}
 

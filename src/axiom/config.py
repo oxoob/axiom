@@ -28,6 +28,9 @@ class ServerSettings(_Section):
     # Localhost only: the GUI is reached from the dev machine through an SSH tunnel.
     host: str = "127.0.0.1"
     port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
+    # Host names the server answers to besides localhost, 127.0.0.1 and ::1 (e.g. when the
+    # GUI is opened by machine name); other Host headers are refused (axiom.local_only).
+    allowed_hosts: list[str] = Field(default_factory=list)
 
 
 class PlotterSettings(_Section):
@@ -97,9 +100,11 @@ class DesignSettings(_Section):
     # Limits for one generator run in the sandbox.
     generator_timeout_s: float = Field(default=30, gt=0, le=600)
     generator_memory_mb: int = Field(default=1024, ge=64, le=16_384)
-    # macOS sandbox-exec around the generator (no network, no writes, no home folder):
-    # auto = use it when available, required = refuse to run without it, off = never.
-    os_sandbox: Literal["auto", "required", "off"] = "auto"
+    # macOS sandbox-exec around the generator (no network, no writes, no home folder): the
+    # security boundary for LLM-written code; the Python-level checks in the child are a
+    # second layer, not a boundary. required = refuse to run without it (the default: fails
+    # closed); auto = use it when available; off = never (only for debugging).
+    os_sandbox: Literal["auto", "required", "off"] = "required"
     # Conversation messages sent to the LLM as history (the newest ones).
     history_messages: int = Field(default=24, ge=2, le=500)
 

@@ -287,3 +287,29 @@ def test_special_area_names_are_unique(setup: tuple[TestClient, SimulatedBackend
         "special_areas": [{"name": "Blue"}, {"name": "Blue"}],
     }
     assert client.post("/api/projects", json=body).status_code == 422
+
+
+def test_go_to_never_moves_when_the_pen_did_not_go_up(
+    setup: tuple[TestClient, SimulatedBackend], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from axiom.plotter import PlotCode
+
+    client, backend = setup
+    slug = create(client)
+    manual(client, "walk_home")
+    manual(client, "walk_mmx", 310)
+    client.post("/api/plotter/areas/teach", json={"project": slug, "area": "Blue"})
+    manual(client, "walk_home")
+    real_manual = backend.manual
+
+    def failing_raise(command, options, distance_mm=None):  # type: ignore[no-untyped-def]
+        if command.value == "raise_pen":
+            return PlotCode.CONNECT_FAILED
+        return real_manual(command, options, distance_mm)
+
+    monkeypatch.setattr(backend, "manual", failing_raise)
+    backend.machine.log.clear()
+    result = client.post("/api/plotter/areas/goto", json={"project": slug, "area": "Blue"}).json()
+    assert result["code"] == int(PlotCode.CONNECT_FAILED)
+    assert backend.machine.log == []  # no walk
+    assert client.get("/api/plotter").json()["position"] == {"x_mm": 0, "y_mm": 0}

@@ -384,3 +384,18 @@ def test_fake_client_demo_flow(env) -> None:
     assert store.iteration("demo", 3).status == "ok"
     job = run_turn(m, "what next?")
     assert job.iterations == []
+
+
+def test_mentioned_iterations_are_sent_along_up_to_the_limit(env) -> None:
+    replies = [good(f"version {i}") for i in range(1, 6)] + [good("combined")]
+    client = Scripted(*replies)
+    m = manager(env, client)
+    for i in range(1, 6):
+        run_turn(m, f"version {i}", parent=None)
+    # A fresh start mentioning five iterations (and one that doesn't exist): at most three
+    # are sent along (MAX_REFERENCED), the missing one is skipped.
+    run_turn(m, "combine #1 #2 #3 #4 #5 and #99", parent=None)
+    request = client.requests[-1][-1]["content"]
+    sent = [n for n in range(1, 6) if f"Iteration #{n} (version {n})" in request]
+    assert sent == [1, 2, 3]
+    assert "#99 (" not in request

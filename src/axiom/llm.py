@@ -59,6 +59,13 @@ class LLMClient(Protocol):
     ) -> Iterator[Chunk]: ...
 
 
+def close_client(client: LLMClient) -> None:
+    """Release the client's connections (clients without a `close` hold none)."""
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
+
+
 def create_client(settings: LLMSettings) -> LLMClient:
     if settings.backend == "fake":
         return FakeClient()
@@ -138,6 +145,9 @@ class OpenAIClient:
             transport=transport,
         )
 
+    def close(self) -> None:
+        self._client.close()
+
     def models(self) -> list[str]:
         data = self._request_json("GET", "models", timeout=15)
         items = data.get("data") if isinstance(data, dict) else None
@@ -208,9 +218,11 @@ class OpenAIClient:
             message = error.get("message") if isinstance(error, dict) else error
             raise LLMError(f"LLM server error: {message}")
         choices = data.get("choices") if isinstance(data, dict) else None
-        if not choices:
-            return Chunk()
-        delta = choices[0].get("delta") or {}
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return Chunk()  # not a chat chunk (or a malformed one): skipped
+        delta = choices[0].get("delta")
+        if not isinstance(delta, dict):
+            delta = {}
         out = splitter.feed(delta.get("content") or "")
         out.reasoning += delta.get("reasoning_content") or delta.get("reasoning") or ""
         out.finish_reason = choices[0].get("finish_reason")

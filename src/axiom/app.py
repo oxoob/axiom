@@ -20,6 +20,7 @@ from axiom.api_projects import router as projects_router
 from axiom.config import Settings, ensure_dirs, load_settings
 from axiom.design import DesignBusy, DesignManager
 from axiom.llm import LLMClient
+from axiom.local_only import LocalOnly, local_hosts
 from axiom.plotter import (
     InvalidState,
     PlotManager,
@@ -72,6 +73,10 @@ def create_app(
     ensure_dirs(settings)
 
     app = FastAPI(title="axiom", version=__version__)
+    # Only this machine's browser tab may use the API (DNS rebinding, cross-site requests).
+    app.add_middleware(
+        LocalOnly, hosts=local_hosts(settings.server.host, settings.server.allowed_hosts)
+    )
     app.state.settings = settings
     plotter = PlotManager(
         backend or create_backend(settings.plotter), PlotOptions.from_settings(settings.plotter)

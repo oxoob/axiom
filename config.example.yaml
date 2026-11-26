@@ -4,6 +4,7 @@
 server:
   host: 127.0.0.1   # localhost only; reach the GUI through `make tunnel`
   port: 8904
+  allowed_hosts: []   # extra Host names to answer to (localhost, 127.0.0.1, ::1 always)
 
 plotter:
   # nextdraw = the real plotter; simulated = no hardware (env AXIOM_PLOTTER_BACKEND overrides)
@@ -52,7 +53,7 @@ design:
   max_repairs: 2             # automatic retries after a failing generator, then ask
   generator_timeout_s: 30
   generator_memory_mb: 1024
-  os_sandbox: auto           # macOS sandbox-exec: auto, required or off
+  os_sandbox: required       # macOS sandbox-exec: required (refuse without it), auto, off
   history_messages: 24       # conversation messages sent to the LLM
 
 projects:

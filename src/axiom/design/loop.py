@@ -24,11 +24,26 @@ from typing import Any, Literal
 from axiom.config import Settings
 from axiom.design import prompts
 from axiom.design.reply import Reply, parse_reply
-from axiom.llm import ChatMessage, LLMCancelled, LLMClient, LLMError, create_client, resolve_model
+from axiom.llm import (
+    ChatMessage,
+    LLMCancelled,
+    LLMClient,
+    LLMError,
+    close_client,
+    create_client,
+    resolve_model,
+)
 from axiom.plotter.base import Estimate
 from axiom.plotter.models import ModelInfo, model_info
 from axiom.preview import preview_key, read_strokes, render_preview
-from axiom.projects import InvalidOperation, Iteration, Message, Project, ProjectStore
+from axiom.projects import (
+    InvalidOperation,
+    Iteration,
+    Message,
+    Project,
+    ProjectError,
+    ProjectStore,
+)
 from axiom.sandbox import GeneratorResult, run_generator
 from axiom.svg_check import check_svg
 
@@ -109,8 +124,7 @@ class DesignManager:
         self._run = run
         self._jobs: dict[str, DesignJob] = {}
         self._threads: dict[str, threading.Thread] = {}
-        self._lock = threading.Lock()
-        self._changed = threading.Condition(self._lock)
+        self._lock = threading.Lock()  # guards the jobs; event streams poll their snapshots
         self._ids = itertools.count(1)
 
     # --- public -------------------------------------------------------------------------
@@ -168,14 +182,6 @@ class DesignManager:
                 job.cancel.set()
             return job
 
-    def wait_change(self, slug: str, version: int, timeout: float) -> None:
-        """Block until the slug's job changes past ``version`` (or the timeout passes)."""
-        with self._changed:
-            self._changed.wait_for(
-                lambda: (job := self._jobs.get(slug)) is not None and job.version != version,
-                timeout=timeout,
-            )
-
     def wait(self, slug: str, timeout: float | None = None) -> bool:
         thread = self._threads.get(slug)
         if thread is None:
@@ -186,18 +192,16 @@ class DesignManager:
     # --- job ----------------------------------------------------------------------------
 
     def _update(self, job: DesignJob, **changes: Any) -> None:
-        with self._changed:
+        with self._lock:
             for key, value in changes.items():
                 setattr(job, key, value)
             job.version += 1
-            self._changed.notify_all()
 
     def _append(self, job: DesignJob, reply: str = "", reasoning: str = "") -> None:
-        with self._changed:
+        with self._lock:
             job.reply += reply
             job.reasoning = (job.reasoning + reasoning)[-REASONING_TAIL * 2 :]
             job.version += 1
-            self._changed.notify_all()
 
     def _run_job(
         self, job: DesignJob, project: Project, parent: Parent, settings: Settings
@@ -224,8 +228,21 @@ class DesignManager:
             logger.exception("cannot store system message for %s", job.slug)
 
     def _turn(self, job: DesignJob, project: Project, parent: Parent, settings: Settings) -> None:
-        persona, design = settings.persona, settings.design
         client = self._client_factory(settings)
+        try:
+            self._turn_with(client, job, project, parent, settings)
+        finally:
+            close_client(client)  # one client per turn: its connections go with it
+
+    def _turn_with(
+        self,
+        client: LLMClient,
+        job: DesignJob,
+        project: Project,
+        parent: Parent,
+        settings: Settings,
+    ) -> None:
+        persona, design = settings.persona, settings.design
         model = resolve_model(client, settings.llm, job.model)
         self._update(job, model=model)
         model_settings = settings.llm.for_model(model)
@@ -428,16 +445,18 @@ class DesignManager:
     def _context(self, slug: str, parent: int | None, request: str) -> list[str]:
         """The working iteration's script, plus other iterations the request mentions."""
         numbers = [parent] if parent is not None else []
+        mentioned = 0
         for found in re.findall(r"#(\d+)", request):
             n = int(found)
-            if n not in numbers and len(numbers) <= MAX_REFERENCED:
+            if n not in numbers and mentioned < MAX_REFERENCED:
                 numbers.append(n)
+                mentioned += 1
         parts = []
         for n in numbers:
             try:
                 iteration = self.store.iteration(slug, n)
                 script = self.store.iteration_file(slug, n, "generator").read_text()
-            except Exception:
+            except (ProjectError, OSError):  # mentioned but not there (or no script): skip
                 continue
             note = ""
             if iteration.status == "error" and iteration.error:

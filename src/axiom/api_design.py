@@ -23,7 +23,7 @@ from axiom.config import (
     save_section,
 )
 from axiom.design import DesignManager
-from axiom.llm import LLMError, create_client
+from axiom.llm import LLMError, close_client, create_client
 
 KEEPALIVE_S = 15.0
 
@@ -148,10 +148,13 @@ def _models(llm: LLMSettings) -> dict[str, Any]:
         "models": [],
         "error": None,
     }
+    client = create_client(llm)
     try:
-        result["models"] = create_client(llm).models()
+        result["models"] = client.models()
     except LLMError as exc:
         result["error"] = str(exc)
+    finally:
+        close_client(client)
     return result
 
 

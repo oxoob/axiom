@@ -121,3 +121,27 @@ def test_fake_client_cancel() -> None:
                 [{"role": "user", "content": "Request: rose"}], "f", ModelSettings(), cancel
             )
         )
+
+
+def test_malformed_stream_chunks_are_skipped() -> None:
+    lines = [
+        'data: {"choices": ["not an object"]}',
+        'data: {"choices": [{"delta": "not an object"}]}',
+        'data: {"choices": {"0": {}}}',
+        "data: [1, 2, 3]",
+        "data: " + json.dumps({"choices": [{"delta": {"content": "fine"}}]}),
+        "data: [DONE]",
+    ]
+    body = ("\n\n".join(lines) + "\n\n").encode()
+    client = client_for(lambda request: httpx.Response(200, content=body))
+    chunks = list(client.chat([{"role": "user", "content": "hi"}], "m", ModelSettings()))
+    assert "".join(c.content for c in chunks) == "fine"
+
+
+def test_clients_release_their_connections() -> None:
+    from axiom.llm import close_client
+
+    client = client_for(lambda request: httpx.Response(200, json={"data": []}))
+    close_client(client)
+    assert client._client.is_closed
+    close_client(FakeClient())  # nothing to close: no error

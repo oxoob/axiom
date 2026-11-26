@@ -73,6 +73,9 @@ ALLOWED_EVENTS = frozenset(
 )
 REMOVED_BUILTINS = ("open", "input", "breakpoint", "help", "exit", "quit", "copyright", "credits")
 MAX_LOG_CHARS = 20_000
+# Rewriting a function's code or default arguments: refused, so the installed hook (whose
+# allowlists are its default arguments) can't be changed even if a script reaches it.
+PROTECTED_FUNCTION_ATTRIBUTES = frozenset({"__code__", "__defaults__", "__kwdefaults__"})
 
 
 class SandboxViolation(PermissionError):
@@ -136,12 +139,46 @@ def make_import(real_import):
     return guarded_import
 
 
-def audit_hook(event: str, args: tuple[object, ...]) -> None:
-    if event in ALLOWED_EVENTS:
-        return
-    if event == "import" and args and isinstance(args[0], str) and allowed_module(args[0]):
-        return
-    raise SandboxViolation(f"not allowed in generator scripts: {event}")
+def make_audit_hook():
+    """The audit hook, with everything it uses bound now, as default arguments.
+
+    A script can reach this module (e.g. through `random._os.sys.modules`) and change its
+    globals, or the builtins module; a hook that looked names up when called could then be
+    switched off. This one looks nothing up: its allowlists, `type`, `str` and the exception
+    are bound at creation, and the event that would rewrite them (setting a function's
+    `__code__` or `__defaults__`) is refused. Import names must be exact `str`s, so a str
+    subclass with a custom `__eq__` can't pass the allowlist.
+
+    This layer is defence in depth: the boundary is the OS sandbox (sandbox-exec) around
+    the process, which keeps the home folder and the network out of reach even if this
+    layer fails."""
+    exact = frozenset((DRAW_MODULE, "axiom", *ALLOWED_MODULES))
+    prefixes = tuple(name + "." for name in ALLOWED_MODULES)
+
+    def hook(
+        event,
+        args,
+        _allowed=ALLOWED_EVENTS,
+        _exact=exact,
+        _prefixes=prefixes,
+        _protected=PROTECTED_FUNCTION_ATTRIBUTES,
+        _type=type,
+        _str=str,
+        _violation=SandboxViolation,
+    ):
+        if event == "object.__setattr__":
+            if len(args) >= 2 and _type(args[1]) is _str and args[1] in _protected:
+                raise _violation(f"not allowed in generator scripts: setting {args[1]}")
+            return
+        if event in _allowed:
+            return
+        if event == "import" and args:
+            name = args[0]
+            if _type(name) is _str and (name in _exact or name.startswith(_prefixes)):
+                return
+        raise _violation(f"not allowed in generator scripts: {event}")
+
+    return hook
 
 
 def script_traceback(exc: BaseException) -> str:
@@ -197,24 +234,32 @@ def main() -> int:
         tools=job.get("tools", []),
         pause_between_layers=job.get("pause_between_layers", True),
     )
+    # The script can reach the builtins module and change it: it is restored as soon as
+    # the script ends, before anything is reported (bound now: `vars` may be gone by then).
+    builtins_dict = vars(builtins)
+    saved_builtins = dict(builtins_dict)
+    failure: BaseException | None = None
     sys.stdout = sys.stderr = log
-    sys.addaudithook(audit_hook)
+    sys.addaudithook(make_audit_hook())  # not kept in a variable: unreachable from the script
     try:
         exec(code, namespace)
         generate = namespace.get("generate")
         if not callable(generate):
             raise NameError("the script must define a function generate(d)")
         generate(drawing)
-        svg = drawing.to_svg()
-        result = {"ok": True, "svg": svg, "stats": drawing.stats()}
-    except MemoryError:
-        result["error"] = "MemoryError: the generator used more memory than allowed"
-    except RecursionError:
-        result["error"] = "RecursionError: maximum recursion depth exceeded"
+        result = {"ok": True, "svg": drawing.to_svg(), "stats": drawing.stats()}
     except BaseException as exc:  # SystemExit, KeyboardInterrupt, ... all count as failures
-        result["error"] = script_traceback(exc)
+        failure = exc
     finally:
         sys.stdout, sys.stderr = sys.__stdout__, sys.__stderr__
+        builtins_dict.clear()
+        builtins_dict.update(saved_builtins)
+    if isinstance(failure, MemoryError):
+        result["error"] = "MemoryError: the generator used more memory than allowed"
+    elif isinstance(failure, RecursionError):
+        result["error"] = "RecursionError: maximum recursion depth exceeded"
+    elif failure is not None:
+        result["error"] = script_traceback(failure)
     result["log"] = log.getvalue()[:MAX_LOG_CHARS]
     emit(out, result)
     return 0

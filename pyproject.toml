@@ -23,6 +23,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "coverage>=7.17.5",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
     "ty>=0.0.109",

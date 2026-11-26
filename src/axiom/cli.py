@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 import uvicorn
@@ -16,6 +17,9 @@ def _serve(args: argparse.Namespace) -> int:
     settings = load_settings()
     host = args.host or settings.server.host
     port = args.port or settings.server.port
+    # The app answers to its bind address (axiom.local_only): pass the override on.
+    server = settings.server.model_copy(update={"host": host, "port": port})
+    settings = settings.model_copy(update={"server": server})
     if args.reload:
         # Reload mode needs an import string; the factory re-reads the config on each reload.
         uvicorn.run("axiom.app:create_app", factory=True, host=host, port=port, reload=True)
@@ -28,8 +32,11 @@ def _config(args: argparse.Namespace) -> int:
     settings = load_settings()
     if args.path:
         print(settings.config_file)
-    else:
-        print(settings.model_dump_json(indent=2))
+        return 0
+    # Never print the API key: this output ends up in terminals, logs and ssh sessions.
+    data = settings.model_dump(mode="json")
+    data["llm"]["api_key"] = "(set)" if settings.llm.api_key else None
+    print(json.dumps(data, indent=2))
     return 0
 
 

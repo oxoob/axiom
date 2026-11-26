@@ -13,6 +13,16 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AXIOM_LLM_API_KEY", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _test_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    # TestClient sends "Host: testserver"; the app answers to local names only.
+    import axiom.local_only
+
+    monkeypatch.setattr(
+        axiom.local_only, "LOCAL_HOSTS", axiom.local_only.LOCAL_HOSTS | {"testserver"}
+    )
+
+
 def wait_for(predicate: Callable[[], bool], timeout: float = 5.0, interval: float = 0.005) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():

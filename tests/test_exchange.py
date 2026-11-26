@@ -400,3 +400,49 @@ def test_archiving_by_hand_lasts_until_the_next_change(client: TestClient) -> No
     exported = client.get("/api/projects/fresh/export").content
     imported = commit(client, upload(client, exported))["project"]
     assert client.get(f"/api/projects/{imported['slug']}").json()["archived"] is False
+
+
+def test_an_untidy_export_is_repaired_and_reported(client: TestClient) -> None:
+    files, manifest = sample()
+    manifest["export_version"] = 2  # a newer wrapper: read as far as this version can
+    files["notes-from-a-newer-exporter.txt"] = b"x"  # outside project/
+    files["project/iterations/1/iteration.yaml"] = files["project/iterations/002/iteration.yaml"]
+    files["project/iterations/003/generator.py"] = b"def generate(d): pass\n"  # no yaml
+    files["project/iterations/README"] = b"a stray file"
+    del files["project/config.yaml"]
+    make_zip(files, manifest=manifest)  # fills the manifest's file list
+    del files["project/iterations/001/reasoning.txt"]  # listed but missing
+    report = upload(client, make_zip(files, manifest=manifest, fix=False))
+    warnings, notes = texts(report, "warning"), texts(report, "info")
+    assert "outside the project" in warnings
+    assert "Listed in the manifest but missing: iterations/001/reasoning.txt" in warnings
+    assert "Iteration folder 003 is incomplete" in warnings
+    assert "iterations/1" in warnings and "iterations/README" in warnings
+    assert "Made by a newer exporter (version 2)" in notes
+    assert "No plot settings in the export" in notes
+    assert "file flags corrected" in notes  # 001 claims a reasoning file it no longer has
+    project = commit(client, report)["project"]
+    detail = client.get(f"/api/projects/{project['slug']}").json()
+    assert [i["number"] for i in detail["iterations"]] == [1, 2]
+
+
+def test_a_final_artwork_without_its_iteration_is_dropped(client: TestClient) -> None:
+    files, manifest = sample()
+    for name in [n for n in files if n.startswith("project/iterations/001/")]:
+        del files[name]
+    report = upload(client, make_zip(files, manifest=manifest))
+    assert "final artwork's iteration #1 is missing" in texts(report, "warning")
+    project = commit(client, report)["project"]
+    assert project["final_iteration"] is None
+    detail = client.get(f"/api/projects/{project['slug']}").json()
+    assert detail["has_final"] is False and detail["has_thumbnail"] is False
+
+
+def test_unreadable_plot_settings_fall_back_to_the_defaults(client: TestClient) -> None:
+    files, manifest = sample()
+    files["project/config.yaml"] = b"pen_pos_down: [unclosed"
+    report = upload(client, make_zip(files, manifest=manifest))
+    assert "Plot settings can't be read" in texts(report, "warning")
+    project = commit(client, report)["project"]
+    settings = client.get(f"/api/projects/{project['slug']}/plot-settings").json()
+    assert settings["pen_pos_down"] is None

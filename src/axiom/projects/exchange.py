@@ -65,6 +65,7 @@ from axiom.projects.store import (
     ProjectError,
     ProjectNotFound,
     ProjectStore,
+    _iteration_dirname,
     _write_yaml,
     slugify,
 )
@@ -866,7 +867,10 @@ class _Normalizer:
         numbers: set[int] = set()
         flags = 0
         for child in sorted(root.iterdir()):
-            if not (child.is_dir() and child.name.isdigit()):
+            # Only the store's own folder names (001, 002, ...): "1" and "001" would both be
+            # iteration 1.
+            named = child.name.isdigit() and child.name == _iteration_dirname(int(child.name))
+            if not (child.is_dir() and named):
                 self.unknown.append(child.relative_to(self.folder).as_posix())
                 self._set_aside(child, "unknown")
                 continue
