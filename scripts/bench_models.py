@@ -5,6 +5,12 @@
     uv run python scripts/bench_models.py --models A B --runs 3 --cases rose,hilbert
     uv run python scripts/bench_models.py --report-only bench-out/20261124-1700
 
+One model in two configurations (e.g. oMLX's MTP off and on, changed in oMLX between the
+runs): name each run with --label and add the second to the first's folder with --append:
+
+    uv run python scripts/bench_models.py --models M --label M-plain --runs 1 --out DIR
+    uv run python scripts/bench_models.py --models M --label M+MTP --runs 1 --out DIR --append
+
 The real app runs in this process, on its own data folder (bench-out/<time>/home), with
 the simulated plotter: every turn goes through the same design loop, sandbox, SVG check
 and plot estimate as in the GUI. The LLM connection (server URL, API key) comes from the
@@ -19,6 +25,10 @@ other models are unloaded (pinned ones are left alone and reported), the model i
 and warmed up, and its resident memory is measured at rest ("loaded") and during the turn
 ("peak"). Models that were loaded before the benchmark are loaded again at the end.
 --no-isolate keeps oMLX's own loading and unloading (memory then mixes models).
+
+Speed: "Output ch/s" is the characters the model wrote (reasoning, scripts, reply) per second
+of thinking and writing, across repairs: a stand-in for tokens per second that does not depend
+on how long an answer is.
 
 Output in the run folder: results.jsonl (written after every run), results.csv, report.html
 (summary per model and per case, and a blind A/B sheet to judge the drawings), svg/.
@@ -280,11 +290,17 @@ def run_once(
     run: int,
     args: argparse.Namespace,
     others: list[str] | None = None,
+    label: str | None = None,
 ) -> dict[str, Any]:
-    project = client.post(
+    """One design turn. `model` is what the LLM server is asked for; `label` (default: the
+    model) is the name the result is stored and reported under."""
+    label = label or model
+    created = client.post(
         "/api/projects",
-        json={"title": f"{case.id} r{run} {model}", "size": case.size, "tools": case.tools},
-    ).json()
+        json={"title": f"{case.id} r{run} {label}", "size": case.size, "tools": case.tools},
+    )
+    created.raise_for_status()
+    project = created.json()
     slug = project["slug"]
     parent: int | str | None = None
     if case.start_svg is not None:
@@ -338,10 +354,16 @@ def run_once(
         final_svg = store.iteration_file(slug, final.number, "svg").read_text()
     robot = [m for m in store.conversation(slug) if m.role == "robot"]
     reply = robot[-1].text if robot else ""
+    scripts = sum(
+        len(store.iteration_file(slug, it.number, "generator").read_text()) for it in iterations
+    )
+    output = reasoning + scripts + sum(len(m.text) for m in robot)
+    generating = phases.get("thinking", 0) + phases.get("writing", 0)
 
     result: dict[str, Any] = {
         "case": case.id,
-        "model": model,
+        "model": label,
+        "model_id": model,
         "run": run,
         "state": "timeout" if timed_out else snapshot["state"],
         "total_s": round(total, 1),
@@ -355,6 +377,8 @@ def run_once(
         "made_drawing": bool(iterations),
         "check_warnings": len(final.check["warnings"]) if final and final.check else None,
         "reasoning_chars": reasoning,
+        "output_chars": output,
+        "output_cps": round(output / generating, 1) if generating > 1 else None,
         "error": (snapshot.get("error") or (final.error if final else None) or "")[-300:],
         "reply": reply,
         "summary": final.summary if final else "",
@@ -370,7 +394,7 @@ def run_once(
         "stated_reading": None,
     }
     if final_svg is not None:
-        name = f"{case.id}-r{run}-{re.sub(r'[^A-Za-z0-9.-]+', '_', model)}.svg"
+        name = f"{case.id}-r{run}-{re.sub(r'[^A-Za-z0-9.-]+', '_', label)}.svg"
         (args.out / "svg" / name).write_text(final_svg)
         result["svg"] = f"svg/{name}"
     if case.keep_intact and case.start_svg is not None:
@@ -389,7 +413,7 @@ def run_bench(args: argparse.Namespace) -> None:
     source = load_settings(args.home).llm if args.home else load_settings().llm
     runs = list(plan(cases, args.models, args.runs))
     print(f"{len(cases)} cases × {len(args.models)} models × {args.runs} runs = {len(runs)} turns")
-    print(f"models: {', '.join(args.models)}")
+    print(f"models: {', '.join(args.models)}" + (f" (as {args.label})" if args.label else ""))
     print(
         f"sampling: temperature {args.temperature}, top_p {args.top_p}, top_k {args.top_k}, "
         f"max_tokens {args.max_tokens}; LLM server {source.base_url} ({source.backend})"
@@ -417,26 +441,36 @@ def run_bench(args: argparse.Namespace) -> None:
     prepare_starts(cases)
 
     out: Path = args.out
+    names = [args.label] if args.label else args.models
+    sampling = {
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
+        "max_tokens": args.max_tokens,
+    }
+    case_list = [{k: v for k, v in vars(c).items() if k != "start_svg"} for c in cases]
+    meta: dict[str, Any]
+    if args.append:
+        meta = append_meta(out, names, sampling, case_list)
+    else:
+        meta = {
+            "started": datetime.now().isoformat(timespec="seconds"),
+            "models": names,
+            "runs": args.runs,
+            "cases": case_list,
+            "sampling": sampling,
+            "host": os.uname().nodename,
+            "memory_budget_gb": args.memory_budget or None,
+        }
+    meta.setdefault("model_ids", {}).update(dict(zip(names, args.models, strict=True)))
+    phase = {"models": names, "started": datetime.now().isoformat(timespec="seconds")}
+    meta.setdefault("phases", []).append(phase)
     (out / "svg").mkdir(parents=True, exist_ok=True)
     home = out / "home"
     home.mkdir(exist_ok=True)
     config = home / "config.yaml"
     config.write_text(yaml.safe_dump(bench_settings(source, args.models, args), sort_keys=False))
     os.chmod(config, 0o600)  # holds the API key
-    meta = {
-        "started": datetime.now().isoformat(timespec="seconds"),
-        "models": args.models,
-        "runs": args.runs,
-        "cases": [{k: v for k, v in vars(c).items() if k != "start_svg"} for c in cases],
-        "sampling": {
-            "temperature": args.temperature,
-            "top_p": args.top_p,
-            "top_k": args.top_k,
-            "max_tokens": args.max_tokens,
-        },
-        "host": os.uname().nodename,
-        "memory_budget_gb": args.memory_budget or None,
-    }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
     with warnings.catch_warnings():  # starlette's notice about httpx versions
@@ -445,7 +479,7 @@ def run_bench(args: argparse.Namespace) -> None:
 
     settings = load_settings(home)
     app = create_app(settings, backend=SimulatedBackend())
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")  # the app answers to local names
     store = app.state.projects
 
     manager = None if args.no_isolate else ModelManager.connect(settings.llm)
@@ -458,11 +492,13 @@ def run_bench(args: argparse.Namespace) -> None:
         for m in loaded:
             if not m.get("pinned"):
                 manager.unload(m["id"])
-        meta["llm_server_base_gb"] = llm_server_gb(llm_server_pids())
+        base = llm_server_gb(llm_server_pids())
+        phase["llm_server_base_gb"] = base
+        meta.setdefault("llm_server_base_gb", base)  # the first phase's, for the report
         meta["loaded_before"] = before
         meta["pinned"] = pinned
         kept = f" (with pinned {', '.join(pinned)})" if pinned else ""
-        print(f"  oMLX without models{kept}: {meta['llm_server_base_gb']} GB")
+        print(f"  oMLX without models{kept}: {base} GB")
     meta["isolated"] = manager is not None
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
@@ -471,9 +507,24 @@ def run_bench(args: argparse.Namespace) -> None:
     finally:
         if manager is not None:
             manager.restore(before, args.models)
-    meta["finished"] = datetime.now().isoformat(timespec="seconds")
+    phase["finished"] = meta["finished"] = datetime.now().isoformat(timespec="seconds")
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     write_report(out)
+
+
+def append_meta(
+    out: Path, names: list[str], sampling: dict[str, Any], cases: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The run folder's meta, for adding a run: same sampling and cases, new names only."""
+    meta = json.loads((out / "meta.json").read_text())
+    if meta.get("sampling") != sampling:
+        raise SystemExit(f"--append: the sampling differs from {out}'s: {meta.get('sampling')}")
+    if [c["id"] for c in meta["cases"]] != [c["id"] for c in cases]:
+        raise SystemExit(f"--append: the cases differ from {out}'s")
+    if taken := sorted(set(names) & set(meta["models"])):
+        raise SystemExit(f"--append: {', '.join(taken)} already in {out} (use --label)")
+    meta["models"] = [*meta["models"], *names]
+    return meta
 
 
 def loop(
@@ -489,21 +540,22 @@ def loop(
     warmed: dict[str, list[float]] = meta.setdefault("warm_up_s", {})
     results_file = out / "results.jsonl"
     for number, (run, case, model) in enumerate(runs, start=1):
+        name = args.label or model
         others = None
         if manager is not None:
             started = time.monotonic()
             others = manager.isolate(model)
             warm_up(llm, model)
-            warmed.setdefault(model, []).append(round(time.monotonic() - started, 1))
+            warmed.setdefault(name, []).append(round(time.monotonic() - started, 1))
             if others:
                 print(f"  still loaded (pinned): {', '.join(others)}")
-        elif model not in warmed:
+        elif name not in warmed:
             print(f"warm-up {model} …", flush=True)
             first = warm_up(llm, model)
-            warmed[model] = [first]
+            warmed[name] = [first]
             print(f"  first token after {first} s")
-        print(f"[{number}/{len(runs)}] r{run} {case.id} · {model} …", end=" ", flush=True)
-        result = run_once(client, store, case, model, run, args, others)
+        print(f"[{number}/{len(runs)}] r{run} {case.id} · {name} …", end=" ", flush=True)
+        result = run_once(client, store, case, model, run, args, others, label=name)
         with results_file.open("a") as handle:
             handle.write(json.dumps(result) + "\n")
         status = (
@@ -520,8 +572,8 @@ def loop(
         )
         print(
             f"{status}, {result['total_s']} s (thinking {result['thinking_s']} s), "
-            f"{result['iterations']} iteration(s), {result['reasoning_chars']} chars reasoning"
-            f"{memory}"
+            f"{result['iterations']} iteration(s), {result['reasoning_chars']} chars reasoning, "
+            f"{result['output_cps'] or NA} ch/s{memory}"
         )
         (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
@@ -530,7 +582,8 @@ def loop(
 
 CSV_FIELDS = [
     "case", "model", "run", "state", "final_ok", "first_try_ok", "attempts", "iterations",
-    "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "keep_intact",
+    "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "output_chars",
+    "output_cps", "model_id", "keep_intact",
     "layers_ok", "stated_reading", "check_warnings", "estimate_s", "points",
     "llm_loaded_gb", "llm_server_peak_gb", "other_models", "summary", "reply", "error", "svg",
 ]  # fmt: skip
@@ -555,15 +608,18 @@ def model_rows(
     results: list[dict[str, Any]],
     models: list[str],
     budget_gb: float | None = None,
-    base_gb: float | None = None,
+    base_gb: float | dict[str, float | None] | None = None,
 ) -> list[list[str]]:
+    """One row per model. `base_gb`: oMLX's memory without models (per model when the runs
+    were made at different times), subtracted from the peak to get the model's own share."""
     rows = []
     for model in models:
+        base = base_gb.get(model) if isinstance(base_gb, dict) else base_gb
         rs = [r for r in results if r["model"] == model]
         keep = [r["keep_intact"] for r in rs if r["keep_intact"] is not None]
         loaded = [r["llm_loaded_gb"] for r in rs if r.get("llm_loaded_gb")]
         peaks = [r["llm_server_peak_gb"] for r in rs if r["llm_server_peak_gb"]]
-        own = round(max(peaks) - (base_gb or 0), 1) if peaks else None  # the model's share
+        own = round(max(peaks) - (base or 0), 1) if peaks else None  # the model's share
         fits = (
             [NA if own is None else f"{'yes' if own <= budget_gb else 'no'} ({own:.1f})"]
             if budget_gb
@@ -580,6 +636,7 @@ def model_rows(
                 med([r["thinking_s"] for r in rs]),
                 med([r["writing_s"] for r in rs]),
                 med([r["reasoning_chars"] for r in rs]),
+                med([r.get("output_cps") for r in rs]),
                 f"{100 * statistics.mean(keep):.0f}%" if keep else NA,
                 pct([r["stated_reading"] for r in rs]),
                 pct([r["layers_ok"] for r in rs]),
@@ -589,6 +646,15 @@ def model_rows(
             ]
         )
     return rows
+
+
+def phase_bases(meta: dict[str, Any]) -> dict[str, float | None]:
+    """oMLX's memory without models, per model: from the run (phase) that measured it."""
+    bases: dict[str, float | None] = {m: meta.get("llm_server_base_gb") for m in meta["models"]}
+    for phase in meta.get("phases", []):
+        for model in phase["models"]:
+            bases[model] = phase.get("llm_server_base_gb", bases.get(model))
+    return bases
 
 
 def table(head: list[str], rows: list[list[str]]) -> str:
@@ -612,11 +678,11 @@ def write_report(out: Path) -> None:
     summary = table(
         [
             "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)",
-            "Total s (median)", "Thinking s", "Writing s", "Reasoning chars",
+            "Total s (median)", "Thinking s", "Writing s", "Reasoning chars", "Output ch/s",
             "Kept #1 intact", "Stated reading", "Layers used", "Loaded GB", "Peak GB",
             *([f"Model ≤ {budget:g} GB"] if budget else []),
         ],
-        model_rows(results, models, budget, meta.get("llm_server_base_gb")),
+        model_rows(results, models, budget, phase_bases(meta)),
     )  # fmt: skip
     if meta.get("isolated"):
         base = meta.get("llm_server_base_gb")
@@ -770,6 +836,11 @@ def main(argv: list[str] | None = None) -> None:
         "--no-isolate", action="store_true",
         help="do not unload other oMLX models before each turn",
     )  # fmt: skip
+    parser.add_argument("--label", help="name the results under this label (one model; e.g. M+MTP)")
+    parser.add_argument(
+        "--append", action="store_true",
+        help="add this run to an existing --out folder (same cases and sampling)",
+    )  # fmt: skip
     parser.add_argument("--dry-run", action="store_true", help="show the plan only")
     parser.add_argument("--report-only", type=Path, metavar="DIR", help="rebuild a report")
     args = parser.parse_args(argv)
@@ -779,8 +850,12 @@ def main(argv: list[str] | None = None) -> None:
     if len(set(args.models)) != len(args.models):
         parser.error("--models: each model once")
     args.out = args.out or ROOT / "bench-out" / datetime.now().strftime("%Y%m%d-%H%M")
-    if not args.dry_run and args.out.exists() and any(args.out.iterdir()):
-        parser.error(f"{args.out} is not empty")
+    if args.label and len(args.models) != 1:
+        parser.error("--label: one model only")
+    if args.append and not (args.out and (args.out / "meta.json").exists()):
+        parser.error("--append: give --out, a run folder with a meta.json")
+    if not args.append and not args.dry_run and args.out.exists() and any(args.out.iterdir()):
+        parser.error(f"{args.out} is not empty (use --append to add a run)")
     try:
         run_bench(args)
     except KeyboardInterrupt:
