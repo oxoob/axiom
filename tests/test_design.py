@@ -6,19 +6,21 @@ import pytest
 
 from axiom.config import ModelSettings, load_settings
 from axiom.design import DesignBusy, DesignManager, parse_reply
-from axiom.design.loop import compare_layers
+from axiom.design.loop import MAX_SCRIPT_CHARS, compare_layers
 from axiom.design.prompts import system_prompt
 from axiom.llm import Chunk, FakeClient, LLMError
 from axiom.plotter import Estimate
 from axiom.plotter.models import model_info
 from axiom.projects import (
     InvalidOperation,
+    IterationNotFound,
     PageSize,
     ProjectCreate,
     ProjectStore,
     ProjectUpdate,
     Tool,
 )
+from axiom.sandbox import run_generator
 
 SCRIPT = "from axiom.draw import *\n\ndef generate(d):\n    d.circle(50, 50, 20)\n"
 
@@ -399,3 +401,132 @@ def test_mentioned_iterations_are_sent_along_up_to_the_limit(env) -> None:
     sent = [n for n in range(1, 6) if f"Iteration #{n} (version {n})" in request]
     assert sent == [1, 2, 3]
     assert "#99 (" not in request
+
+
+# --- hand edits -------------------------------------------------------------------------
+
+
+def run_edit(m: DesignManager, script: str, base: int | None, summary: str = ""):
+    job = m.start_edit("demo", script, base, summary)
+    assert m.wait("demo", 30)
+    return job
+
+
+BIGGER = SCRIPT.replace("20)", "30)")
+
+
+def test_hand_edit_makes_an_edited_iteration_with_notes(env) -> None:
+    _, store = env
+    m = manager(env, Scripted(good()))
+    run_turn(m, "draw a circle")
+    job = run_edit(m, BIGGER, 1, "  radius   30 ")
+    assert (job.kind, job.state, job.error, job.iterations) == ("edit", "done", None, [2])
+    edited = store.iteration("demo", 2)
+    assert (edited.parent, edited.model, edited.edited, edited.status) == (1, None, True, "ok")
+    assert edited.summary == "radius 30"
+    assert edited.has_preview and not edited.has_reasoning
+    assert edited.check and edited.check["ok"] and edited.estimate
+    assert store.iteration_file("demo", 2, "generator").read_text() == BIGGER
+    assert not store.iteration("demo", 1).edited  # The Robot's own iteration
+    artist, note = store.conversation("demo")[-2:]
+    assert (artist.role, artist.iteration, artist.text) == (
+        "artist",
+        1,
+        "Edited the generator of #1 by hand: radius 30",
+    )
+    assert (note.role, note.iteration) == ("system", 2)
+    assert note.text == "#2: The Artist's edited generator runs."
+    assert edited.message == artist.id
+    assert job.snapshot()["kind"] == "edit"
+
+
+def test_hand_edit_from_scratch_gets_a_default_summary(env) -> None:
+    _, store = env
+    job = run_edit(manager(env, Scripted()), SCRIPT, None)
+    assert job.iterations == [1]
+    first = store.iteration("demo", 1)
+    assert (first.parent, first.summary, first.edited) == (None, "Hand edit", True)
+    assert store.conversation("demo")[0].text == "Edited a generator from scratch by hand."
+
+
+def test_failing_hand_edit_is_kept_and_not_repaired(env) -> None:
+    _, store = env
+    client = Scripted(good())
+    m = manager(env, client)
+    run_turn(m, "draw a circle")
+    broken = SCRIPT.replace("20)", "radius)")
+    job = run_edit(m, broken, 1)
+    assert job.state == "done" and job.iterations == [2]
+    assert len(client.requests) == 1  # no LLM call: no repair
+    failed = store.iteration("demo", 2)
+    assert failed.status == "error" and failed.edited and failed.summary == "Hand edit of #1"
+    assert "NameError" in (failed.error or "")
+    assert job.error == (
+        "#2: The Artist's edited generator fails: NameError: name 'radius' is not defined"
+    )
+    assert store.conversation("demo")[-1].text == job.error
+
+
+def test_hand_edit_whose_svg_fails_the_check_fails(env) -> None:
+    _, store = env
+    job = run_edit(manager(env, Scripted()), "def generate(d):\n    pass\n", None)
+    first = store.iteration("demo", 1)
+    assert first.status == "error" and "plotter check" in (first.error or "")
+    assert job.error and "fails" in job.error
+
+
+def test_hand_edits_run_in_the_sandbox(env) -> None:
+    _, store = env
+    script = "def generate(d):\n    open('/etc/hosts').read()\n    d.circle(50, 50, 20)\n"
+    run_edit(manager(env, Scripted()), script, None)
+    assert "NameError" in (store.iteration("demo", 1).error or "")  # no open() at all
+    script = "import os\n\ndef generate(d):\n    d.circle(50, 50, 20)\n"
+    run_edit(manager(env, Scripted()), script, None)
+    assert "import of 'os' is not allowed" in (store.iteration("demo", 2).error or "")
+
+
+def test_hand_edit_and_request_share_the_one_job(env) -> None:
+    gate = threading.Event()
+    m = manager(env, Scripted(good(), gate=gate))
+    m.start("demo", "first")
+    with pytest.raises(DesignBusy, match="previous request"):
+        m.start_edit("demo", SCRIPT, None)
+    gate.set()
+    assert m.wait("demo", 10)
+    blocked = threading.Event()
+
+    def slow_run(*args, **kwargs):
+        blocked.wait(5)
+        return run_generator(*args, **kwargs)
+
+    m._run = slow_run
+    m.start_edit("demo", SCRIPT, 1)
+    with pytest.raises(DesignBusy, match="your edit"):
+        m.start("demo", "second")
+    blocked.set()
+    assert m.wait("demo", 30)
+
+
+def test_hand_edit_validation(env) -> None:
+    m = manager(env, Scripted())
+    with pytest.raises(IterationNotFound):
+        m.start_edit("demo", SCRIPT, 3)
+    with pytest.raises(InvalidOperation, match="empty"):
+        m.start_edit("demo", "  \n", None)
+    with pytest.raises(InvalidOperation, match="longer"):
+        m.start_edit("demo", "#" * (MAX_SCRIPT_CHARS + 1), None)
+
+
+def test_next_turn_builds_on_the_hand_edit(env) -> None:
+    client = Scripted(good(), good("bigger still"))
+    m = manager(env, client)
+    run_turn(m, "draw a circle")
+    run_edit(m, BIGGER, 1, "radius 30")
+    run_turn(m, "add a square")
+    sent = client.requests[1]
+    assert "(the current iteration) Iteration #2 (radius 30)" in sent[-1]["content"]
+    assert BIGGER.strip() in sent[-1]["content"]
+    history = [x["content"] for x in sent[1:-1]]
+    assert "Edited the generator of #1 by hand: radius 30" in history
+    assert "(note from the app) #2: The Artist's edited generator runs." in history
+    assert "keep The Artist's changes as written" in sent[0]["content"]

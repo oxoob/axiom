@@ -276,6 +276,8 @@ export interface Iteration {
   has_preview: boolean
   has_reasoning: boolean
   model: string | null
+  /** The generator was written or edited by hand, not by the LLM. */
+  edited?: boolean
   stats: IterationStats | null
 }
 
@@ -438,6 +440,8 @@ export interface DesignJob {
   id?: string
   slug?: string
   request?: string
+  /** An LLM request, or a hand edit of a generator script. */
+  kind?: 'request' | 'edit'
   model?: string | null
   phase?: DesignPhase
   attempt?: number
@@ -462,6 +466,9 @@ export interface ModelList {
 export const design = {
   start: (slug: string, text: string, parent: Parent, model: string | null, layer: number | null = null) =>
     request<DesignJob>('POST', `${projectPath(slug)}/design`, { text, parent, model, layer }),
+  /** Run a generator script edited by hand, as a new iteration based on `base`. */
+  edit: (slug: string, script: string, base: number | null, summary = '') =>
+    request<DesignJob>('POST', `${projectPath(slug)}/design/edit`, { script, base, summary }),
   state: (slug: string) => request<DesignJob>('GET', `${projectPath(slug)}/design`),
   cancel: (slug: string) => request<DesignJob>('POST', `${projectPath(slug)}/design/cancel`),
   models: () => request<ModelList>('GET', '/api/llm/models'),

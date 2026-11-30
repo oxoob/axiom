@@ -180,3 +180,32 @@ def test_config_persona_and_design(client: TestClient, home: Path) -> None:
     assert settings.persona.artist_name == "Sam"
     assert settings.design.max_repairs == 1
     assert client.put("/api/config/design", json={"max_repairs": 9}).status_code == 422
+
+
+EDIT = "from axiom.draw import *\n\ndef generate(d):\n    d.circle(100, 100, 40)\n"
+
+
+def test_hand_edit_endpoint(client: TestClient, slug: str) -> None:
+    client.post(f"/api/projects/{slug}/design", json={"text": "a spiral"})
+    finish(client, slug)
+    response = client.post(
+        f"/api/projects/{slug}/design/edit", json={"script": EDIT, "base": 1, "summary": "a circle"}
+    )
+    assert response.status_code == 202
+    assert response.json()["kind"] == "edit"
+    job = finish(client, slug)
+    assert (job["state"], job["iterations"], job["error"]) == ("done", [2], None)
+    iteration = client.get(f"/api/projects/{slug}/iterations/2").json()
+    assert (iteration["edited"], iteration["parent"], iteration["model"]) == (True, 1, None)
+    assert client.get(f"/api/projects/{slug}/iterations/2/generator.py").text == EDIT
+
+
+def test_hand_edit_endpoint_validation(client: TestClient, slug: str) -> None:
+    url = f"/api/projects/{slug}/design/edit"
+    assert client.post(url, json={"script": EDIT, "base": 4}).status_code == 404
+    assert client.post(url, json={"script": EDIT, "base": 0}).status_code == 422
+    assert client.post(url, json={"script": ""}).status_code == 422
+    assert client.post(url, json={"script": "#" * 200_001}).status_code == 422
+    assert client.post(url, json={"script": EDIT, "summary": "x" * 201}).status_code == 422
+    assert client.post(url, json={"script": "   "}).status_code == 409
+    assert client.post("/api/projects/nope/design/edit", json={"script": EDIT}).status_code == 404

@@ -7,7 +7,7 @@ from axiom.plotter.models import ModelInfo
 from axiom.projects import Project
 from axiom.sandbox.runner import ALLOWED_MODULES
 
-SYSTEM_PROMPT_VERSION = 3
+SYSTEM_PROMPT_VERSION = 4
 
 DRAW_REFERENCE = """\
 from axiom.draw import *   # Drawing, Layer and the helpers below
@@ -96,6 +96,8 @@ Prompt: <the one request that would make this iteration from scratch>
   they are, unless it says to replace or remove something.
 - When a request applies to one layer, change and add only that layer: every other layer
   must stay exactly as it is, path for path. The app checks this.
+- {artist} may edit a script by hand (the conversation says so): build on the edited
+  script and keep {artist}'s changes as written, unless asked to change them.
 - New random values must not shift the existing ones: draw them from a separate generator,
   e.g. `rng = random.Random(7)`, and leave the existing `random` calls and their order as
   they are.

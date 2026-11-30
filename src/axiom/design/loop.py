@@ -6,8 +6,12 @@ When the script fails or its SVG fails the check, the error goes back to the LLM
 ``design.max_repairs`` more attempts; every attempt is kept as an iteration. After that,
 The Robot reports the problem and waits for The Artist.
 
-One job per project at a time. Jobs live in memory; everything worth keeping is in the
-project store, so a restart only loses a turn that was still running.
+A hand edit (`DesignManager.start_edit`) is a job too: The Artist's script is run, checked
+and stored like The Robot's, as a new iteration marked `edited`, without the LLM and
+without repairs. The conversation records it, so the next turn builds on the edited script.
+
+One job per project at a time (a request or an edit). Jobs live in memory; everything worth
+keeping is in the project store, so a restart only loses a turn that was still running.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from typing import Any, Literal
 
 from axiom.config import Settings
 from axiom.design import prompts
-from axiom.design.reply import Reply, parse_reply
+from axiom.design.reply import parse_reply
 from axiom.llm import (
     ChatMessage,
     LLMCancelled,
@@ -54,10 +58,12 @@ Phase = Literal[
     "starting", "thinking", "writing", "running", "checking", "estimating", "rendering", "done"
 ]
 Parent = int | Literal["latest"] | None
+JobKind = Literal["request", "edit"]
 
 MAX_REFERENCED = 3  # other iterations "#n" mentioned in a request that are sent along
 REASONING_TAIL = 4000  # reasoning sent with live snapshots
 MAX_REASONING_CHARS = 2_000_000  # reasoning stored with an iteration
+MAX_SCRIPT_CHARS = 200_000  # a hand-edited generator script
 
 
 class DesignBusy(Exception):
@@ -69,6 +75,7 @@ class DesignJob:
     id: str
     slug: str
     request: str
+    kind: JobKind = "request"  # an LLM request, or a hand edit of a generator
     model: str | None = None
     layer: int | None = None  # the one layer the request applies to; None: all layers
     state: JobState = "running"
@@ -90,6 +97,7 @@ class DesignJob:
             "id": self.id,
             "slug": self.slug,
             "request": self.request,
+            "kind": self.kind,
             "model": self.model,
             "layer": self.layer,
             "state": self.state,
@@ -143,22 +151,53 @@ class DesignManager:
         if layer is not None and layer not in {t.layer for t in project.tools}:
             raise InvalidOperation(f"layer {layer} has no tool in the project")
         settings = self._settings()
-        with self._lock:
-            current = self._jobs.get(slug)
-            if current is not None and current.state == "running":
-                raise DesignBusy(f"{slug}: The Robot is still working on the previous request")
-            job = DesignJob(
-                id=f"d{next(self._ids)}",
+        return self._launch(
+            DesignJob(
+                id="",
                 slug=slug,
                 request=text,
                 model=model,
                 layer=layer,
                 max_attempts=1 + settings.design.max_repairs,
-            )
+            ),
+            lambda job: self._turn(job, project, parent, settings),
+            settings,
+        )
+
+    def start_edit(self, slug: str, script: str, base: int | None, summary: str = "") -> DesignJob:
+        """Run a generator script The Artist wrote or edited, as a new iteration on `base`
+        (None: a script from scratch). No LLM, no repairs: a failing script is stored as a
+        failed iteration, and the job ends with its error."""
+        project = self.store.get(slug)
+        if base is not None:
+            self.store.iteration(slug, base)
+        if not script.strip():
+            raise InvalidOperation("the script is empty")
+        if len(script) > MAX_SCRIPT_CHARS:
+            raise InvalidOperation(f"the script is longer than {MAX_SCRIPT_CHARS} characters")
+        settings = self._settings()
+        summary = " ".join(summary.split())[:200]
+        return self._launch(
+            DesignJob(id="", slug=slug, request=summary, kind="edit", phase="running"),
+            lambda job: self._edit_turn(job, project, script, base, summary, settings),
+            settings,
+        )
+
+    def _launch(
+        self, job: DesignJob, turn: Callable[[DesignJob], None], settings: Settings
+    ) -> DesignJob:
+        """Register the job (one running job per project) and run `turn` in a thread."""
+        slug = job.slug
+        with self._lock:
+            current = self._jobs.get(slug)
+            if current is not None and current.state == "running":
+                what = "your edit" if current.kind == "edit" else "the previous request"
+                raise DesignBusy(f"{slug}: The Robot is still working on {what}")
+            job.id = f"d{next(self._ids)}"
             self._jobs[slug] = job
             thread = threading.Thread(
                 target=self._run_job,
-                args=(job, project, parent, settings),
+                args=(job, turn, settings),
                 name=f"design-{slug}",
                 daemon=True,
             )
@@ -204,10 +243,10 @@ class DesignManager:
             job.version += 1
 
     def _run_job(
-        self, job: DesignJob, project: Project, parent: Parent, settings: Settings
+        self, job: DesignJob, turn: Callable[[DesignJob], None], settings: Settings
     ) -> None:
         try:
-            self._turn(job, project, parent, settings)
+            turn(job)
             self._update(job, state="done", phase="done", finished=time.time())
         except LLMCancelled:
             self._system(job, f"Stopped by {settings.persona.artist_name}.")
@@ -286,7 +325,17 @@ class DesignManager:
                 self._update(job, messages=[*job.messages, message.id])
                 return
             iteration, error = self._make_iteration(
-                job, project, reply, reasoning, base, artist, model, machine, keep_from=parent
+                job,
+                project,
+                reply.script,
+                machine,
+                parent=base,
+                message=artist.id,
+                summary=reply.summary,
+                prompt=reply.prompt,
+                reasoning=reasoning,
+                model=model,
+                keep_from=parent,
             )
             text = reply.text or reply.summary or f"Iteration #{iteration.number}."
             message = self.store.add_message(
@@ -342,27 +391,69 @@ class DesignManager:
             self._append(job, chunk.content, chunk.reasoning)
         return "".join(parts), "".join(thinking)[:MAX_REASONING_CHARS]
 
+    def _edit_turn(
+        self,
+        job: DesignJob,
+        project: Project,
+        script: str,
+        base: int | None,
+        summary: str,
+        settings: Settings,
+    ) -> None:
+        """A hand edit: the Artist's note, the run as an iteration, and the app's note on
+        the result (both notes go to the LLM with the history of later turns)."""
+        artist = settings.persona.artist_name
+        what = f"the generator of #{base}" if base is not None else "a generator from scratch"
+        note = f"Edited {what} by hand" + (f": {summary}" if summary else ".")
+        message = self.store.add_message(job.slug, "artist", note, iteration=base)
+        self._update(job, messages=[*job.messages, message.id])
+        iteration, error = self._make_iteration(
+            job,
+            project,
+            script,
+            model_info(settings.plotter.model),
+            parent=base,
+            message=message.id,
+            summary=summary or (f"Hand edit of #{base}" if base is not None else "Hand edit"),
+            edited=True,
+        )
+        if error is None:
+            result = f"#{iteration.number}: {artist}'s edited generator runs."
+        else:
+            last = (error.strip().splitlines() or ["unknown error"])[-1].rstrip()
+            result = f"#{iteration.number}: {artist}'s edited generator fails: {last}"
+        done = self.store.add_message(job.slug, "system", result, iteration=iteration.number)
+        self._update(
+            job,
+            iterations=[*job.iterations, iteration.number],
+            messages=[*job.messages, done.id],
+            error=None if error is None else result,
+        )
+
     def _make_iteration(
         self,
         job: DesignJob,
         project: Project,
-        reply: Reply,
-        reasoning: str,
-        parent: int | None,
-        artist: Message,
-        model: str,
+        script: str,
         machine: ModelInfo,
+        *,
+        parent: int | None,
+        message: int,
+        summary: str = "",
+        prompt: str = "",
+        reasoning: str = "",
+        model: str | None = None,
         keep_from: int | None = None,
+        edited: bool = False,
     ) -> tuple[Iteration, str | None]:
         """Run the script and store the result as an iteration; returns it and its error.
 
         For a one-layer request, every other layer must be exactly as in `keep_from` (the
         iteration the turn builds on); otherwise the iteration fails and is repaired."""
-        assert reply.script is not None
         design = self._settings().design
         self._update(job, phase="running")
         result = self._run(
-            reply.script,
+            script,
             project.size.width_mm,
             project.size.height_mm,
             [t.model_dump(mode="json") for t in project.tools],
@@ -399,12 +490,12 @@ class DesignManager:
             stats = {**(stats or {}), "log": result.log[-2000:]}
         iteration = self.store.add_iteration(
             job.slug,
-            generator=reply.script,
+            generator=script,
             svg=result.svg,
             parent=parent,
-            summary=reply.summary,
-            prompt=reply.prompt,
-            message=artist.id,
+            summary=summary,
+            prompt=prompt,
+            message=message,
             error=error,
             check=check,
             estimate=estimate,
@@ -413,6 +504,7 @@ class DesignManager:
             reasoning=reasoning.strip() or None,
             model=model,
             stats=stats,
+            edited=edited,
         )
         return iteration, error
 

@@ -159,4 +159,5 @@ class Iteration(_Model):
     preview_key: str | None = None  # what the preview was rendered from (page, tools)
     has_reasoning: bool = False  # reasoning.txt: the LLM's thinking for this attempt
     model: str | None = None  # LLM model that wrote the generator
+    edited: bool = False  # the generator was written or edited by hand, not by the LLM
     stats: dict[str, Any] | None = None  # drawing statistics from the generator run

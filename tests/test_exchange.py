@@ -446,3 +446,17 @@ def test_unreadable_plot_settings_fall_back_to_the_defaults(client: TestClient) 
     project = commit(client, report)["project"]
     settings = client.get(f"/api/projects/{project['slug']}/plot-settings").json()
     assert settings["pen_pos_down"] is None
+
+
+def test_a_hand_edited_iteration_stays_hand_edited(client: TestClient) -> None:
+    commit(client, upload(client, SAMPLE_V1.read_bytes()))
+    path = home(client) / "projects" / "sample-export" / "iterations" / "002" / "iteration.yaml"
+    data = yaml.safe_load(path.read_text())
+    assert data["edited"] is False  # exported before hand edits existed: the default
+    path.write_text(yaml.safe_dump({**data, "edited": True}, sort_keys=False))
+    exported = client.get("/api/projects/sample-export/export").content
+    report = upload(client, exported)
+    assert texts(report, "warning") == ""
+    slug = commit(client, report)["project"]["slug"]
+    iterations = client.get(f"/api/projects/{slug}").json()["iterations"]
+    assert [i["edited"] for i in iterations] == [False, True]

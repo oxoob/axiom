@@ -23,6 +23,7 @@ from axiom.config import (
     save_section,
 )
 from axiom.design import DesignManager
+from axiom.design.loop import MAX_SCRIPT_CHARS
 from axiom.llm import LLMError, close_client, create_client
 
 KEEPALIVE_S = 15.0
@@ -54,6 +55,14 @@ class DesignRequest(BaseModel):
     layer: int | None = Field(default=None, ge=1, le=99)
 
 
+class EditRequest(BaseModel):
+    """A generator script written or edited by The Artist, run as a new iteration."""
+
+    script: str = Field(min_length=1, max_length=MAX_SCRIPT_CHARS)
+    base: int | None = Field(default=None, ge=1)  # the iteration it was edited from
+    summary: str = Field(default="", max_length=200)
+
+
 IDLE = {"state": "idle"}
 
 
@@ -62,6 +71,11 @@ def start_turn(slug: str, body: DesignRequest, design: Design) -> dict[str, Any]
     if isinstance(body.parent, int) and body.parent < 1:
         raise HTTPException(status_code=422, detail="parent must be an iteration number")
     return design.start(slug, body.text, body.parent, body.model, body.layer).snapshot()
+
+
+@router.post("/projects/{slug}/design/edit", status_code=202)
+def start_edit(slug: str, body: EditRequest, design: Design) -> dict[str, Any]:
+    return design.start_edit(slug, body.script, body.base, body.summary).snapshot()
 
 
 @router.get("/projects/{slug}/design")

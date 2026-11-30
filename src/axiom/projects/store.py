@@ -395,6 +395,7 @@ class ProjectStore:
         reasoning: str | None = None,
         model: str | None = None,
         stats: dict[str, Any] | None = None,
+        edited: bool = False,
     ) -> Iteration:
         """Store a new iteration. Pass the error when it failed (with or without an SVG)."""
         if svg is None and error is None:
@@ -437,6 +438,7 @@ class ProjectStore:
                 preview_key=preview_key if preview_png is not None else None,
                 has_reasoning=bool(reasoning),
                 model=model,
+                edited=edited,
                 stats=stats,
             )
             # iteration.yaml last: an iteration exists only once it is complete.

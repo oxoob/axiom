@@ -17,6 +17,7 @@
   } from '../api'
   import { handoff } from '../handoff.svelte'
   import { go } from '../router.svelte'
+  import type CodeEditor from './CodeEditor.svelte'
   import SvgViewer from './SvgViewer.svelte'
 
   let { slug }: { slug: string } = $props()
@@ -125,6 +126,7 @@
         const first = seen === ''
         seen = key
         if (!first) load()
+        if (!first && snapshot.state !== 'running') editFinished(snapshot)
       }
       if (snapshot.state === 'running') scrollChat()
     })
@@ -181,6 +183,154 @@
       stale = true
     }
   })
+
+  // --- editing the generator by hand ----------------------------------------------------
+  // The editor works on one iteration's script (`base`); Run makes a new iteration from it,
+  // through the same sandbox and checks as The Robot's scripts. Unsaved text is kept in the
+  // browser per project and iteration, so switching iterations or reloading loses nothing.
+
+  type Editing = { base: number; original: string; text: string; summary: string; restored: boolean }
+  let editing = $state<Editing | null>(null)
+  let editor: CodeEditor | undefined = $state()
+  // CodeMirror is most of the editor's weight: it is loaded when a generator is first shown.
+  let Editor = $state<typeof CodeEditor | null>(null)
+  $effect(() => {
+    if (panel === 'generator' && !Editor) {
+      import('./CodeEditor.svelte')
+        .then((m) => (Editor = m.default))
+        .catch((e) => (notice = { kind: 'error', text: `The code editor did not load: ${e}` }))
+    }
+  })
+  let ranScript: string | null = null // the script of the edit run that is in progress
+  let pendingLine = $state<number | null>(null)
+  const dirty = $derived(editing != null && editing.text !== editing.original)
+
+  const draftKey = (base: number) => `axiom.edit.${slug}.${base}`
+
+  function saveDraft(e: Editing) {
+    store(draftKey(e.base), e.text !== e.original || e.summary ? JSON.stringify({ text: e.text, summary: e.summary }) : null)
+  }
+
+  function readDraft(base: number): { text: string; summary: string } | null {
+    try {
+      const d = JSON.parse(readStored(draftKey(base)) ?? 'null')
+      return d && typeof d.text === 'string' ? { text: d.text, summary: String(d.summary ?? '') } : null
+    } catch {
+      return null
+    }
+  }
+
+  async function generatorText(n: number): Promise<string> {
+    const r = await fetch(projectUrls.iterationGenerator(slug, n))
+    if (!r.ok) throw new Error(`HTTP ${r.status}`)
+    return r.text()
+  }
+
+  async function startEdit(it: Iteration) {
+    try {
+      const original = await generatorText(it.number)
+      const draft = readDraft(it.number)
+      editing = {
+        base: it.number,
+        original,
+        text: draft?.text ?? original,
+        summary: draft?.summary ?? '',
+        restored: draft != null && draft.text !== original,
+      }
+      panel = 'generator'
+    } catch (e) {
+      notice = { kind: 'error', text: `Edit: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  function changeEdit(text: string) {
+    if (!editing) return
+    editing.text = text
+    saveDraft(editing)
+  }
+
+  function changeSummary(summary: string) {
+    if (!editing) return
+    editing.summary = summary
+    saveDraft(editing)
+  }
+
+  function revertEdit() {
+    if (!editing) return
+    editing.text = editing.original
+    editing.summary = ''
+    editing.restored = false
+    store(draftKey(editing.base), null)
+  }
+
+  async function runEdit() {
+    if (!editing || running || !editing.text.trim()) return
+    notice = null
+    const { base, text: script, summary } = editing
+    try {
+      ranScript = script
+      job = await design.edit(slug, script, base, summary)
+      store(draftKey(base), null) // it is an iteration now
+    } catch (e) {
+      ranScript = null
+      notice = { kind: 'error', text: `Run: ${e instanceof Error ? e.message : String(e)}` }
+    }
+  }
+
+  /** After our edit ran: show its iteration, with the editor open on its script. */
+  function editFinished(snapshot: DesignJob) {
+    if (snapshot.kind !== 'edit' || ranScript == null) return
+    const n = snapshot.iterations?.at(-1)
+    const script = ranScript
+    ranScript = null
+    if (n == null) return
+    selected = n
+    editing = { base: n, original: script, text: script, summary: '', restored: false }
+    panel = 'generator'
+  }
+
+  // The editor belongs to its iteration: selecting another one closes it (the draft stays).
+  $effect(() => {
+    if (editing && current && current.number !== editing.base && ranScript == null) editing = null
+  })
+
+  /** Select an iteration by hand. */
+  function select(n: number | null) {
+    selected = n
+  }
+
+  /** An error with its `generator.py, line N` references as links into the script. */
+  function errorParts(text: string): { text: string; line: number | null }[] {
+    const parts: { text: string; line: number | null }[] = []
+    const re = /File "generator\.py", line (\d+)/g
+    let last = 0
+    for (const m of text.matchAll(re)) {
+      if (m.index > last) parts.push({ text: text.slice(last, m.index), line: null })
+      parts.push({ text: m[0], line: Number(m[1]) })
+      last = m.index + m[0].length
+    }
+    if (last < text.length) parts.push({ text: text.slice(last), line: null })
+    return parts
+  }
+
+  function gotoLine(line: number) {
+    panel = 'generator'
+    pendingLine = line
+  }
+
+  $effect(() => {
+    const line = pendingLine
+    if (line != null && editor && (editing || panelText != null)) {
+      editor.goto(line)
+      pendingLine = null
+    }
+  })
+
+  function askToFix(it: Iteration) {
+    text = `Fix the error in #${it.number}.`
+    parent = it.number
+    composeBox?.focus()
+  }
 
   async function send() {
     const request = text.trim()
@@ -326,7 +476,7 @@
             <span class="text">{m.text}</span>
             {#if m.layer != null}<span class="badge layer-badge">layer {m.layer} only</span>{/if}
             {#if m.iteration != null}
-              <button class="chip" class:active={selected === m.iteration} onclick={() => (selected = m.iteration)}>
+              <button class="chip" class:active={selected === m.iteration} onclick={() => select(m.iteration)}>
                 {m.role === 'artist' ? `on #${m.iteration}` : `#${m.iteration}`}
               </button>
             {/if}
@@ -335,7 +485,7 @@
         {#if running}
           <div class="bubble robot live" aria-live="polite">
             <span class="who">
-              {robot} · {PHASES[job.phase ?? 'starting']}
+              {job.kind === 'edit' ? `${persona.artist}'s edit` : robot} · {PHASES[job.phase ?? 'starting']}
               {#if (job.attempt ?? 1) > 1}<span class="badge paused">repair {job.attempt! - 1} of {job.max_attempts! - 1}</span>{/if}
               <span class="muted">{formatDuration(job.elapsed_s)}</span>
             </span>
@@ -413,11 +563,13 @@
           {#if current.summary}<p class="summary">{current.summary}</p>{/if}
           <p class="muted small">
             {#if current.parent != null}
-              based on <button class="link" onclick={() => (selected = current.parent)}>#{current.parent}</button>
+              based on <button class="link" onclick={() => select(current.parent)}>#{current.parent}</button>
             {:else}fresh start{/if}
-            · {formatDate(current.created)}{#if current.model} · {current.model}{/if}
+            · {formatDate(current.created)}{#if current.edited} · <span class="badge edited">hand edit</span>{:else if current.model} · {current.model}{/if}
           </p>
-          {#if current.error}<pre class="msg error small error-text">{current.error}</pre>{/if}
+          {#if current.error}
+            <pre class="msg error small error-text">{#each errorParts(current.error) as part, i (i)}{#if part.line != null}<button class="link line-link" onclick={() => gotoLine(part.line!)} title="Show line {part.line} in the generator">{part.text}</button>{:else}{part.text}{/if}{/each}</pre>
+          {/if}
           {#if current.prompt}
             <div class="prompt">
               <p class="small"><span class="muted">Prompt for this result:</span> {current.prompt}</p>
@@ -458,11 +610,35 @@
             {/if}
             <button onclick={() => (panel = panel === 'generator' ? null : 'generator')}
               aria-pressed={panel === 'generator'}>Generator</button>
+            <button onclick={() => startEdit(current)} disabled={editing?.base === current.number}
+              title="Edit this iteration's generator by hand; Run makes a new iteration from it">Edit</button>
+            {#if current.status === 'error'}
+              <button onclick={() => askToFix(current)} disabled={running}
+                title="Put a request to fix this iteration in the message box">Ask {robot} to fix #{current.number}</button>
+            {/if}
             <button onclick={() => (panel = panel === 'reasoning' ? null : 'reasoning')}
               aria-pressed={panel === 'reasoning'} title="What the model thought while making this iteration"
               >Reasoning</button>
           </div>
-          {#if panel}
+          {#if panel === 'generator' && editing && editing.base === current.number && Editor}
+            <div class="edit-bar">
+              <input class="edit-summary" type="text" maxlength="200" placeholder="What did you change? (optional)"
+                value={editing.summary} oninput={(e) => changeSummary(e.currentTarget.value)} aria-label="What did you change" />
+              <button class="primary" onclick={runEdit} disabled={running || !editing.text.trim()}
+                title="Run the script as a new iteration based on #{editing.base} (⌘/Ctrl+Enter)">Run</button>
+              <button onclick={revertEdit} disabled={!dirty && !editing.summary} title="Back to #{editing.base}'s script">Revert</button>
+              <button onclick={() => (editing = null)} title="Close the editor; unsaved changes are kept as a draft">Close</button>
+            </div>
+            <p class="muted small edit-note">
+              {#if running && job.kind === 'edit'}Running…
+              {:else if dirty}Unsaved changes to #{editing.base}'s generator{#if editing.restored}{' '}(restored draft){/if} · ⌘/Ctrl+Enter runs
+              {:else}Editing #{editing.base}'s generator · ⌘/Ctrl+Enter runs{/if}
+            </p>
+            <Editor bind:this={editor} value={editing.text} onchange={changeEdit} onrun={runEdit}
+              label="Generator script of #{editing.base}" />
+          {:else if panel === 'generator' && panelText != null && !panelText.startsWith('Could not load') && Editor}
+            <Editor bind:this={editor} value={panelText} readonly label="Generator script of #{current.number}" />
+          {:else if panel}
             <pre class="code" class:prose={panel === 'reasoning'}>{panelText ?? 'Loading…'}</pre>
           {/if}
         </div>
@@ -473,7 +649,7 @@
           {#each newestFirst as it (it.number)}
             <li>
               <button class="thumb" class:active={selected === it.number} class:failed={it.status === 'error'}
-                onclick={() => (selected = it.number)} title={it.summary || firstLine(it.error)}>
+                onclick={() => select(it.number)} title={(it.summary || firstLine(it.error)) + (it.edited ? ' (hand edit)' : '')}>
                 {#if it.has_svg}
                   <img src={projectUrls.iterationSvg(slug, it.number)} alt="" loading="lazy" />
                 {:else}
@@ -710,6 +886,33 @@
     font-family: inherit;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .edit-bar {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    margin-top: 0.5rem;
+  }
+
+  .edit-summary {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+
+  .edit-note {
+    margin: 0.25rem 0;
+  }
+
+  .line-link {
+    font: inherit;
+    color: inherit;
+    text-decoration: underline;
+  }
+
+  .badge.edited {
+    border-color: var(--accent);
+    color: var(--accent);
   }
 
   button[aria-pressed='true'] {

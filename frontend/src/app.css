@@ -8,6 +8,13 @@
   --down: #b3412e;
   --warn: #b7791f;
   --card: #fffdf9;
+  /* code editor (generator scripts) */
+  --code-keyword: #8a3b8f;
+  --code-string: #2e6b3a;
+  --code-number: #a0522d;
+  --code-def: #2f5d8a;
+  --code-active: rgba(47, 93, 138, 0.06);
+  --code-selection: rgba(47, 93, 138, 0.2);
   color-scheme: light dark;
   font-family: system-ui, -apple-system, sans-serif;
   line-height: 1.5;
@@ -24,6 +31,12 @@
     --down: #e98a78;
     --warn: #e0b25c;
     --card: #22211e;
+    --code-keyword: #d49ad8;
+    --code-string: #9ccf9c;
+    --code-number: #e6a477;
+    --code-def: #7fb0e0;
+    --code-active: rgba(127, 176, 224, 0.07);
+    --code-selection: rgba(127, 176, 224, 0.25);
   }
 }
 
