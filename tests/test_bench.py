@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import unquote
@@ -77,7 +78,8 @@ class FakeOMLX:
         path = request.url.raw_path.decode().removeprefix("/v1")
         if path == "/models/status":
             return httpx.Response(200, json={"models": [
-                {"id": m, "loaded": m in self.loaded, "pinned": m in self.pinned}
+                {"id": m, "loaded": m in self.loaded, "pinned": m in self.pinned,
+                 "actual_size": 27_620_000_000 if m in self.loaded else 0}
                 for m in self.models
             ]})  # fmt: skip
         _, _, quoted, action = path.split("/")
@@ -100,6 +102,46 @@ def test_model_manager_isolates_and_restores() -> None:
 
     manager.restore(["a/model-4bit", "p"], ["a/model-4bit", "b"])
     assert server.loaded == {"a/model-4bit", "p"}
+    assert manager.model_gb("a/model-4bit") == 27.62  # oMLX's own figure, loaded models only
+    assert manager.model_gb("b") is None
+
+
+def test_memory_is_the_physical_footprint() -> None:
+    bench = load_bench()
+    if sys.platform != "darwin":
+        pytest.skip("macOS only")
+    assert bench.MEMORY_MEASURE == "phys_footprint"
+    footprint = bench.footprint_bytes(os.getpid())
+    assert footprint is not None and footprint > 10_000_000  # this Python process
+    assert bench.footprint_bytes(-1) is None
+
+
+def test_memory_budget_uses_omlx_figure_when_larger() -> None:
+    bench = load_bench()
+    turn = {"first_try_ok": True, "final_ok": True, "attempts": 1, "total_s": 10,
+            "thinking_s": 5, "writing_s": 4, "reasoning_chars": 100, "keep_intact": None,
+            "stated_reading": None, "layers_ok": None, "llm_loaded_gb": 8.0}  # fmt: skip
+    results = [
+        # the process measurement misses most of the model: oMLX's figure decides
+        {**turn, "model": "missed", "llm_model_gb": 27.6, "llm_server_peak_gb": 8.0},
+        # the measured peak (with the KV cache) is above oMLX's figure: the peak decides
+        {**turn, "model": "measured", "llm_model_gb": 12.0, "llm_server_peak_gb": 15.0},
+        # an older run, without oMLX's figure
+        {**turn, "model": "old", "llm_server_peak_gb": 15.0},
+    ]
+    rows = bench.model_rows(results, ["missed", "measured", "old"], 16, 0.5)
+    assert [(row[-4], row[-1]) for row in rows] == [
+        ("27.6", "no (27.6)"),
+        ("12.0", "yes (14.5)"),
+        ("-", "yes (14.5)"),
+    ]
+
+
+def test_append_refuses_another_memory_measure(tmp_path: Path) -> None:
+    bench = load_bench()
+    (tmp_path / "meta.json").write_text(json.dumps({"models": ["a"], "sampling": {}, "cases": []}))
+    with pytest.raises(SystemExit, match="measured memory another way"):
+        bench.append_meta(tmp_path, ["b"], {}, [])
 
 
 def test_model_manager_only_for_omlx() -> None:

@@ -22,8 +22,11 @@ that is not counted, so model loading stays out of the timing.
 
 Memory: on oMLX, only the model under test is loaded during a turn. Before each turn the
 other models are unloaded (pinned ones are left alone and reported), the model is loaded
-and warmed up, and its resident memory is measured at rest ("loaded") and during the turn
-("peak"). Models that were loaded before the benchmark are loaded again at the end.
+and warmed up, and oMLX's memory is measured at rest ("loaded") and during the turn ("peak")
+as macOS's physical footprint (Activity Monitor's "Memory"; the resident size can miss GPU
+memory). oMLX's own figure for the loaded model (its actual_size) is recorded too, and the
+memory budget check uses it when it is larger than the measured share. Models that were
+loaded before the benchmark are loaded again at the end.
 --no-isolate keeps oMLX's own loading and unloading (memory then mixes models).
 
 Speed: "Output ch/s" is the characters the model wrote (reasoning, scripts, reply) per second
@@ -38,6 +41,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
+import ctypes.util
 import html
 import json
 import os
@@ -147,6 +152,48 @@ def plan(cases: list[Case], models: list[str], runs: int) -> Iterator[tuple[int,
 # --- oMLX memory ------------------------------------------------------------------------
 
 
+class _RUsageInfoV2(ctypes.Structure):  # struct rusage_info_v2 (macOS <sys/resource.h>)
+    _fields_ = [("ri_uuid", ctypes.c_uint8 * 16)] + [
+        (name, ctypes.c_uint64)
+        for name in (
+            "ri_user_time", "ri_system_time", "ri_pkg_idle_wkups", "ri_interrupt_wkups",
+            "ri_pageins", "ri_wired_size", "ri_resident_size", "ri_phys_footprint",
+            "ri_proc_start_abstime", "ri_proc_exit_abstime", "ri_child_user_time",
+            "ri_child_system_time", "ri_child_pkg_idle_wkups", "ri_child_interrupt_wkups",
+            "ri_child_pageins", "ri_child_elapsed_abstime", "ri_diskio_bytesread",
+            "ri_diskio_byteswritten",
+        )
+    ]  # fmt: skip
+
+
+_RUSAGE_INFO_V2 = 2
+_libproc: Any = None
+if sys.platform == "darwin":
+    try:
+        _libproc = ctypes.CDLL(ctypes.util.find_library("proc") or "/usr/lib/libproc.dylib")
+    except OSError:
+        _libproc = None
+# What the oMLX memory figures are: macOS's physical footprint (Activity Monitor's "Memory",
+# which includes GPU memory), else the resident size. The resident size can miss most of a
+# model: on the Plotter Host it showed 7.4 GB for a 27.6 GB model.
+MEMORY_MEASURE = "phys_footprint" if _libproc is not None else "resident"
+
+
+def footprint_bytes(pid: int) -> int | None:
+    """macOS's physical footprint of a process, or None when it cannot be read."""
+    if _libproc is None:
+        return None
+    info = _RUsageInfoV2()
+    if _libproc.proc_pid_rusage(pid, _RUSAGE_INFO_V2, ctypes.byref(info)) != 0:
+        return None
+    return int(info.ri_phys_footprint) or None
+
+
+def process_bytes(pid: int) -> int | None:
+    """A process's memory, measured as MEMORY_MEASURE says."""
+    return footprint_bytes(pid) if _libproc is not None else resident_bytes(pid)
+
+
 def llm_server_pids() -> list[int]:
     try:
         out = subprocess.run(["pgrep", "-f", "omlx-server"], capture_output=True, text=True)
@@ -156,7 +203,7 @@ def llm_server_pids() -> list[int]:
 
 
 class MemorySampler(threading.Thread):
-    """Peak resident memory of the local LLM server (oMLX) while a run is going."""
+    """Peak memory of the local LLM server (oMLX) while a run is going."""
 
     def __init__(self, pids: list[int]) -> None:
         super().__init__(daemon=True)
@@ -166,7 +213,7 @@ class MemorySampler(threading.Thread):
 
     def run(self) -> None:
         while not self.stop_event.wait(0.5):
-            total = sum(resident_bytes(pid) or 0 for pid in self.pids)
+            total = sum(process_bytes(pid) or 0 for pid in self.pids)
             self.peak = max(self.peak, total)
 
     def stop(self) -> float | None:
@@ -176,7 +223,7 @@ class MemorySampler(threading.Thread):
 
 
 def llm_server_gb(pids: list[int]) -> float | None:
-    total = sum(resident_bytes(pid) or 0 for pid in pids)
+    total = sum(process_bytes(pid) or 0 for pid in pids)
     return round(total / 1e9, 2) if total else None
 
 
@@ -210,6 +257,13 @@ class ModelManager:
 
     def loaded(self) -> list[dict[str, Any]]:
         return [m for m in self.status() if m.get("loaded") or m.get("is_loading")]
+
+    def model_gb(self, model: str) -> float | None:
+        """oMLX's own figure for a loaded model's memory (its `actual_size`), in GB."""
+        for m in self.loaded():
+            if m["id"] == model and isinstance(m.get("actual_size"), int | float):
+                return round(m["actual_size"] / 1e9, 2)
+        return None
 
     def _path(self, model: str, action: str) -> str:
         return f"/models/{quote(model, safe='')}/{action}"
@@ -461,9 +515,14 @@ def run_bench(args: argparse.Namespace) -> None:
             "sampling": sampling,
             "host": os.uname().nodename,
             "memory_budget_gb": args.memory_budget or None,
+            "memory_measure": MEMORY_MEASURE,
         }
     meta.setdefault("model_ids", {}).update(dict(zip(names, args.models, strict=True)))
-    phase = {"models": names, "started": datetime.now().isoformat(timespec="seconds")}
+    phase = {
+        "models": names,
+        "started": datetime.now().isoformat(timespec="seconds"),
+        "memory_measure": MEMORY_MEASURE,
+    }
     meta.setdefault("phases", []).append(phase)
     (out / "svg").mkdir(parents=True, exist_ok=True)
     home = out / "home"
@@ -521,6 +580,8 @@ def append_meta(
         raise SystemExit(f"--append: the sampling differs from {out}'s: {meta.get('sampling')}")
     if [c["id"] for c in meta["cases"]] != [c["id"] for c in cases]:
         raise SystemExit(f"--append: the cases differ from {out}'s")
+    if meta.get("memory_measure", "resident") != MEMORY_MEASURE:
+        raise SystemExit(f"--append: {out} measured memory another way (as resident memory)")
     if taken := sorted(set(names) & set(meta["models"])):
         raise SystemExit(f"--append: {', '.join(taken)} already in {out} (use --label)")
     meta["models"] = [*meta["models"], *names]
@@ -542,11 +603,13 @@ def loop(
     for number, (run, case, model) in enumerate(runs, start=1):
         name = args.label or model
         others = None
+        model_gb = None
         if manager is not None:
             started = time.monotonic()
             others = manager.isolate(model)
             warm_up(llm, model)
             warmed.setdefault(name, []).append(round(time.monotonic() - started, 1))
+            model_gb = manager.model_gb(model)
             if others:
                 print(f"  still loaded (pinned): {', '.join(others)}")
         elif name not in warmed:
@@ -556,6 +619,7 @@ def loop(
             print(f"  first token after {first} s")
         print(f"[{number}/{len(runs)}] r{run} {case.id} · {name} …", end=" ", flush=True)
         result = run_once(client, store, case, model, run, args, others, label=name)
+        result["llm_model_gb"] = model_gb
         with results_file.open("a") as handle:
             handle.write(json.dumps(result) + "\n")
         status = (
@@ -566,7 +630,8 @@ def loop(
             else "failed"
         )
         memory = (
-            f", {result['llm_loaded_gb']} → {result['llm_server_peak_gb']} GB"
+            f", model {model_gb or NA} GB, oMLX {result['llm_loaded_gb']} → "
+            f"{result['llm_server_peak_gb']} GB"
             if manager is not None
             else ""
         )
@@ -585,7 +650,8 @@ CSV_FIELDS = [
     "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "output_chars",
     "output_cps", "model_id", "keep_intact",
     "layers_ok", "stated_reading", "check_warnings", "estimate_s", "points",
-    "llm_loaded_gb", "llm_server_peak_gb", "other_models", "summary", "reply", "error", "svg",
+    "llm_model_gb", "llm_loaded_gb", "llm_server_peak_gb", "other_models",
+    "summary", "reply", "error", "svg",
 ]  # fmt: skip
 
 
@@ -617,9 +683,13 @@ def model_rows(
         base = base_gb.get(model) if isinstance(base_gb, dict) else base_gb
         rs = [r for r in results if r["model"] == model]
         keep = [r["keep_intact"] for r in rs if r["keep_intact"] is not None]
+        sizes = [r["llm_model_gb"] for r in rs if r.get("llm_model_gb")]
         loaded = [r["llm_loaded_gb"] for r in rs if r.get("llm_loaded_gb")]
         peaks = [r["llm_server_peak_gb"] for r in rs if r["llm_server_peak_gb"]]
-        own = round(max(peaks) - (base or 0), 1) if peaks else None  # the model's share
+        # The model's own share: its peak minus oMLX's base, but never less than oMLX's own
+        # figure for the model, in case the process measurement misses memory.
+        shares = [max(peaks) - (base or 0)] if peaks else []
+        own = round(max(shares + sizes), 1) if shares or sizes else None
         fits = (
             [NA if own is None else f"{'yes' if own <= budget_gb else 'no'} ({own:.1f})"]
             if budget_gb
@@ -640,6 +710,7 @@ def model_rows(
                 f"{100 * statistics.mean(keep):.0f}%" if keep else NA,
                 pct([r["stated_reading"] for r in rs]),
                 pct([r["layers_ok"] for r in rs]),
+                f"{statistics.median(sizes):.1f}" if sizes else NA,
                 f"{statistics.median(loaded):.1f}" if loaded else NA,
                 f"{max(peaks):.1f}" if peaks else NA,
                 *fits,
@@ -675,11 +746,16 @@ def write_report(out: Path) -> None:
         writer.writerows(results)
 
     budget = meta.get("memory_budget_gb")
+    measure = {
+        "phys_footprint": "physical footprint (Activity Monitor's Memory)",
+        "resident": "resident memory (can miss GPU memory)",
+    }[meta.get("memory_measure", "resident")]
     summary = table(
         [
             "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)",
             "Total s (median)", "Thinking s", "Writing s", "Reasoning chars", "Output ch/s",
-            "Kept #1 intact", "Stated reading", "Layers used", "Loaded GB", "Peak GB",
+            "Kept #1 intact", "Stated reading", "Layers used", "Model GB (oMLX)",
+            "Loaded GB", "Peak GB",
             *([f"Model ≤ {budget:g} GB"] if budget else []),
         ],
         model_rows(results, models, budget, phase_bases(meta)),
@@ -688,16 +764,18 @@ def write_report(out: Path) -> None:
         base = meta.get("llm_server_base_gb")
         pinned = meta.get("pinned") or []
         memory_note = (
-            "Memory: oMLX's resident memory with only this model loaded. Loaded = after the "
-            "warm-up, before the turn (median); Peak = highest during a turn (grows with the "
-            f"context). oMLX without models: {base if base is not None else NA} GB; "
-            '"Model ≤ budget" compares the peak minus that (the model\'s own share)'
+            f"Memory: oMLX's {measure} with only this model loaded. Model GB = oMLX's own "
+            "figure for the loaded model (its actual_size); Loaded = oMLX after the warm-up, "
+            "before the turn (median); Peak = highest during a turn (grows with the context). "
+            f"oMLX without models: {base if base is not None else NA} GB; "
+            '"Model ≤ budget" compares the peak minus that (the model\'s own share), or '
+            "Model GB when that is larger"
             + (f", with pinned {', '.join(pinned)} still loaded" if pinned else "")
             + "."
         )
     else:
         memory_note = (
-            "Memory: oMLX's resident memory; other models were not unloaded, so it can include "
+            f"Memory: oMLX's {measure}; other models were not unloaded, so it can include "
             "them (or memory a just-unloaded model had not yet released)."
         )
     case_ids = list(dict.fromkeys(r["case"] for r in results))
