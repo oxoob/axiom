@@ -42,5 +42,11 @@ target-version = "py312"
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 allowed-confusables = ["×"]  # used on purpose in user-facing sizes ("210 × 297 mm")
 
+[tool.uv]
+# nextdraw-api requires nextdrawcore by absolute path inside its own unpacked zip, which
+# differs per machine; use the same wheel from vendor/ instead (scripts/fetch-nextdrawcore.sh).
+override-dependencies = ["nextdrawcore==1.7.5"]
+
 [tool.uv.sources]
 nextdraw-api = { url = "https://software-download.bantamtools.com/nd/api/nextdraw_api.zip" }
+nextdrawcore = { path = "vendor/nextdrawcore-1.7.5-py3-none-any.whl" }

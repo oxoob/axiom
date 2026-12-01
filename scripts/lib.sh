@@ -20,7 +20,7 @@ PLOTTER_USER="${PLOTTER_USER:-}"
 APP_DIR="${APP_DIR:-axiom}"
 AXIOM_HOME_DIR="${AXIOM_HOME_DIR:-axiom-data}"
 AXIOM_PORT="${AXIOM_PORT:-8904}"
-REPO_URL="${REPO_URL:-git@github.com:oxoob/axiom.git}"
+REPO_URL="${REPO_URL:-https://github.com/oxoob/axiom.git}"
 BRANCH="${BRANCH:-main}"
 SERVICE_LABEL="local.axiom.server"
 DRY_RUN="${DRY_RUN:-0}"
@@ -51,7 +51,6 @@ APP_DIR="$(abs "$APP_DIR")"
 AXIOM_HOME="$(abs "$AXIOM_HOME_DIR")"
 LOG_DIR="$HOME/Library/Logs/axiom"
 PLIST="$HOME/Library/LaunchAgents/$SERVICE_LABEL.plist"
-DEPLOY_KEY="$HOME/.ssh/axiom_deploy_key"
 
 say() { printf '\033[1m==> [host] %s\033[0m\n' "$*"; }
 

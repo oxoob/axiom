@@ -18,6 +18,8 @@ frontend/.svelte-kit/
 .vite/
 
 # --- Local / machine-specific ---
+# nextdrawcore's wheel, extracted from Bantam Tools' zip (scripts/fetch-nextdrawcore.sh)
+/vendor/
 deploy.env
 .env
 .env.*

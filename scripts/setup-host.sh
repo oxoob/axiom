@@ -22,67 +22,21 @@ for tool in git uv node; do
 done
 EOF
 
-# Kept in a function: macOS's bash 3.2 can't parse a heredoc inside $(...).
-deploy_key_script() {
-  cat <<'EOF'
-mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-if ! ssh-keygen -F github.com >/dev/null 2>&1; then
-  scanned="$(mktemp)"
-  ssh-keyscan -t ed25519 github.com 2>/dev/null >"$scanned"
-  fingerprint="$(ssh-keygen -lf "$scanned" | awk '{print $2}')"
-  # GitHub's published ED25519 host key fingerprint.
-  if [[ "$fingerprint" != "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ]]; then
-    echo "error: unexpected github.com host key fingerprint: $fingerprint" >&2
-    exit 1
-  fi
-  cat "$scanned" >>"$HOME/.ssh/known_hosts"
-  rm -f "$scanned"
-  say "github.com host key verified and trusted"
-fi
-if [[ ! -f "$DEPLOY_KEY" ]]; then
-  ssh-keygen -q -t ed25519 -N '' -C "axiom-deploy@$(hostname -s)" -f "$DEPLOY_KEY"
-  say "generated $DEPLOY_KEY"
-fi
-if ssh -i "$DEPLOY_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -T git@github.com 2>&1 \
-    | grep -q "successfully authenticated"; then
-  echo "DEPLOY_KEY_OK"
-else
-  echo "DEPLOY_KEY_MISSING"
-  cat "$DEPLOY_KEY.pub"
-fi
-EOF
-}
-
-info "Preparing the Plotter Host's GitHub deploy key"
-repo_path="${REPO_URL#git@github.com:}"
-repo_path="${repo_path%.git}"
-while true; do
-  output="$(deploy_key_script | remote)"
-  printf '%s\n' "$output" | grep -v '^DEPLOY_KEY_' || true
-  if dry_run || grep -q '^DEPLOY_KEY_OK' <<<"$output"; then
-    break
-  fi
-  cat <<EOF
-
-Add the public key above as a read-only deploy key:
-  https://github.com/$repo_path/settings/keys  ->  "Add deploy key" (leave "Allow write access" off)
-EOF
-  read -r -p "Press Enter once it's added (Ctrl-C to abort)... " _
-done
-
-info "Cloning the repository and creating data directories"
+info "Cloning the repository (HTTPS, read-only) and creating data directories"
 remote <<'EOF'
-ssh_cmd="ssh -i $DEPLOY_KEY -o IdentitiesOnly=yes"
 if [[ -d "$APP_DIR/.git" ]]; then
-  say "repository already at $APP_DIR"
+  # Keep an existing checkout on the configured URL (e.g. one cloned over SSH before).
+  git -C "$APP_DIR" remote set-url origin "$REPO_URL"
+  git -C "$APP_DIR" config --unset core.sshCommand || true
+  say "repository already at $APP_DIR (origin: $REPO_URL)"
 else
-  GIT_SSH_COMMAND="$ssh_cmd" git clone --quiet "$REPO_URL" "$APP_DIR"
-  say "cloned into $APP_DIR"
+  GIT_TERMINAL_PROMPT=0 git clone --quiet "$REPO_URL" "$APP_DIR"
+  say "cloned $REPO_URL into $APP_DIR"
 fi
-git -C "$APP_DIR" config core.sshCommand "$ssh_cmd"
 mkdir -p "$AXIOM_HOME/projects" "$LOG_DIR"
 if [[ ! -f "$AXIOM_HOME/config.yaml" ]]; then
   cp "$APP_DIR/config.example.yaml" "$AXIOM_HOME/config.yaml"
+  chmod 600 "$AXIOM_HOME/config.yaml"
   say "created $AXIOM_HOME/config.yaml"
 fi
 EOF

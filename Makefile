@@ -15,6 +15,7 @@ help:
 # --- Local development -------------------------------------------------------------
 
 install:
+	scripts/fetch-nextdrawcore.sh
 	uv sync
 	cd frontend && npm ci
 

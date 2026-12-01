@@ -10,7 +10,7 @@ Development happens on the Development Machine; the app runs on the Plotter Host
 Requirements: [uv](https://docs.astral.sh/uv/) and Node.js. uv provides Python 3.12.
 
 ```bash
-make install     # Python and frontend dependencies
+make install     # Python and frontend dependencies (fetches nextdrawcore into vendor/ first)
 make dev-api     # API server with auto-reload on http://127.0.0.1:8904 (data in ./data)
 make dev-web     # Vite dev server on http://localhost:5173, proxies /api to the API server
 make check       # ruff, ty (non-blocking), svelte-check, pytest
@@ -46,7 +46,7 @@ One-time: copy `deploy.env.example` to `deploy.env` and fill in the Plotter Host
 The Plotter Host needs Remote Login enabled, your SSH key (`ssh-copy-id <plotter-host>`) and Homebrew.
 
 ```bash
-make setup-host            # tools, deploy key, clone, data dirs, LaunchAgent, power settings
+make setup-host            # tools, HTTPS clone, data dirs, LaunchAgent, power settings
 make deploy                # install latest origin/main; REF=<tag|commit> for a specific version
 make start | stop | restart | status
 make logs                  # follow the server log

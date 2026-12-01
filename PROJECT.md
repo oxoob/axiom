@@ -33,8 +33,8 @@ Two machines on the shared LAN:
 - **Plotter Host.** The NextDraw is attached here via USB. The application runs here: server, LLM calls, generator sandbox and plotting. Project data lives here.
 
 Source and access:
-- the code lives in git, in a private GitHub repository. `main` is the deployable branch.
-- the Plotter Host pulls from GitHub with a read-only deploy key.
+- the code lives in git, in a public GitHub repository. `main` is the deployable branch.
+- the Plotter Host pulls from GitHub over HTTPS, read-only and without credentials (no deploy key, no GitHub host key to trust).
 - the dev machine reaches the Plotter Host over SSH (Remote Login enabled on the Plotter Host) with key-based authentication.
 - the GUI is used from the dev machine through an SSH tunnel; the server itself stays bound to localhost on the Plotter Host (see Network and security).
 
@@ -44,7 +44,7 @@ Scripting:
 - targets:
   * `make setup-host` – one-time, idempotent setup of the Plotter Host:
     - checks SSH access and installs or verifies git, uv and Node.js (LTS);
-    - clones the repository to the app directory using the deploy key;
+    - clones the repository over HTTPS to the app directory (an existing checkout is switched to `REPO_URL`);
     - installs Python (version from `.python-version`) via uv and runs `uv sync`;
     - creates data, config and log directories **outside** the code checkout, so deploys never touch projects or configuration;
     - installs the launchd LaunchAgent;
@@ -63,11 +63,11 @@ Running on the Plotter Host:
 
 Defaults (set in `deploy.env` / `config.example.yaml`):
 - code checkout on the Plotter Host: `~/axiom`; data directory (`AXIOM_HOME`): `~/axiom-data`; logs: `~/Library/Logs/axiom/server.log`.
-- server port: 8904. LaunchAgent label: `local.axiom.server`. The Plotter Host's deploy key: `~/.ssh/axiom_deploy_key`.
+- server port: 8904. LaunchAgent label: `local.axiom.server`. Repository URL (`REPO_URL`): `https://github.com/oxoob/axiom.git`.
 - local development on the dev machine keeps its data in `./data` (git-ignored).
 - all scripts work with macOS's built-in bash 3.2; `DRY_RUN=1` prints what would run on the Plotter Host.
 
-Still to verify on the Plotter Host: macOS version, chip (Apple silicon or Intel), and that the NextDraw library installs and connects to the plotter there. The scripts were tested against a simulated Plotter Host on the dev machine (local SSH stand-in and launchd stand-in), not yet against the real Plotter Host.
+The Plotter Host is a Mac mini M4 Pro with 48 GB. Still to verify there: the macOS version, and that the NextDraw library installs and connects to the plotter there. The scripts were tested against a simulated Plotter Host on the dev machine (local SSH stand-in and launchd stand-in), not yet against the real Plotter Host.
 
 # Plotter constraints
 These apply to every generated design and must be part of the LLM system prompt.
@@ -93,7 +93,7 @@ Implementation (phase 2):
 - **Prompt line**: every answer with a script also gives a "Prompt:" line, the single precise request that would make the iteration from scratch (including what earlier iterations established), stored with the iteration and shown with Copy and "Try from scratch", so The Artist learns the vocabulary that gets results directly.
 - **LLM client** (`src/axiom/llm.py`): OpenAI-compatible streaming chat over httpx (`/models`, `/chat/completions`), per-model settings (temperature, max tokens, extra request fields), and a **fake** backend with canned answers for tests and demos (`llm.backend: fake` or `AXIOM_LLM_BACKEND=fake`; "break" or "fail" in a request shows the repair path).
 - **API**: `POST /api/projects/{slug}/design` (text, parent `latest`/null/n, model) starts a turn (409 while one runs); `GET …/design` the job snapshot, `GET …/design/events` live snapshots (SSE), `POST …/design/cancel`; `GET /api/llm/models`, `POST /api/llm/models` (test unsaved settings); `GET /api/config`, `PUT /api/config/llm|persona|design`.
-- **Model benchmark** (`scripts/bench_models.py`, cases in `scripts/bench/cases.yaml`): runs representative turns (simple fresh start, mathematical construction, hatching with a hole, two layers, a follow-up that must keep iteration #1, an ambiguous request, recursion) per model, in its own data folder with the real design loop and the simulated plotter. Same sampling for every model, sequential runs, models alternating, an uncounted warm-up per model. On oMLX only the model under test is loaded during a turn (its model API unloads the others, pinned ones excepted, and the originally loaded models are loaded again afterwards), so memory is per model. Measures: OK on the first try and in the end, attempts, thinking/writing/total time, reasoning length, kept-intact share, stated reading, layers used, oMLX memory with the model loaded and its peak during a turn, the model's own share (minus oMLX's base) checked against a memory budget (default 16 GB, the Plotter Host Mac mini has 32 GB); plus a blind A/B sheet for judging the drawings. Results in `bench-out/<time>/` (git-ignored), written after every turn.
+- **Model benchmark** (`scripts/bench_models.py`, cases in `scripts/bench/cases.yaml`): runs representative turns (simple fresh start, mathematical construction, hatching with a hole, two layers, a follow-up that must keep iteration #1, an ambiguous request, recursion) per model, in its own data folder with the real design loop and the simulated plotter. Same sampling for every model, sequential runs, models alternating, an uncounted warm-up per model. On oMLX only the model under test is loaded during a turn (its model API unloads the others, pinned ones excepted, and the originally loaded models are loaded again afterwards), so memory is per model. Measures: OK on the first try and in the end, attempts, thinking/writing/total time, reasoning length, kept-intact share, stated reading, layers used, oMLX memory with the model loaded and its peak during a turn, the model's own share (minus oMLX's base) checked against a memory budget (default 16 GB, the Plotter Host is a Mac mini M4 Pro with 48 GB); plus a blind A/B sheet for judging the drawings. Results in `bench-out/<time>/` (git-ignored), written after every turn.
 - **Design Area UI** (`frontend/src/design/`, `#/design`, `#/design/<slug>`): project picker; conversation with live streaming, phase and repair attempt, the reasoning folded away, Stop; message box with "Based on" (latest working iteration, fresh start, or any #n) and a model picker (remembered in the browser; falls back to the host's default when the host's server does not have it); the selected iteration in a pan/zoom viewer with the tools' colours and widths on a paper-coloured page and per-layer toggles (the SVG is shown only through `<img>`, never inserted into the page); summary, parent, error, estimate, layer statistics, warnings; Continue from #n, Plot, Make final, SVG, Generator (code), Edit, Reasoning (the model's thinking for that attempt), and on a failed iteration "Ask The Robot to fix #n" (fills the message box); an iteration strip. In an error, `generator.py, line N` links to that line of the script.
 - **Editing generators by hand** (Edit): the iteration's script opens in a code editor (CodeMirror 6: Python highlighting, line numbers, undo, Tab indenting, ⌘/Ctrl+Enter runs; loaded only when a generator is shown). Run (`POST /api/projects/<slug>/design/edit`: script, base iteration, optional summary) is a design job of its own kind: the script runs in the same sandbox, with the same check, layer warnings, estimate and preview as The Robot's, and becomes a new iteration based on the edited one, marked `edited` ("hand edit" instead of a model). No LLM, no automatic repair: a failing edit is kept as a failed iteration. The conversation gets The Artist's note ("Edited the generator of #3 by hand: …") and the app's note on the result ("#7: … runs" / "fails: …"); both reach the LLM with the history, and the next turn's context holds the edited script, so The Robot builds on it (the system prompt says to keep The Artist's changes). One job per project: an edit and a request never run at once. Unsaved editor text is kept in the browser per project and iteration until it runs or is reverted. A hand-written or pasted script is as untrusted as an LLM-written one: the sandbox is the same.
 
@@ -200,6 +200,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
   (this also installs the NextDraw CLI; the zip contains example scripts and an example config file)
   - the distribution name is `nextdraw-api` (import `from nextdraw import NextDraw`); with uv: `uv add "nextdraw-api @ https://software-download.bantamtools.com/nd/api/nextdraw_api.zip"`
   - verified 2026-11-24 on Python 3.12.16 (macOS): installs with uv, imports, and plot preview runs without hardware
+  - its `setup.py` requires `nextdrawcore` from a wheel inside the unpacked zip, by absolute path, so a lockfile would name a folder in one machine's uv cache. `pyproject.toml` overrides it (`override-dependencies`) with `vendor/nextdrawcore-<version>-py3-none-any.whl`, which `scripts/fetch-nextdrawcore.sh` extracts from the same zip after checking the zip's hash in `uv.lock` (uv checks the wheel's). `vendor/` is git-ignored: the wheel's license is not stated, so it is not redistributed. `make install` and `make deploy` run the script before `uv sync`; after a new nextdraw release, update the version in `pyproject.toml` and run `uv lock`.
   - pyaxidraw (AxiDraw API 3.9.6) was evaluated first but only supports AxiDraw models 1–6, so it was replaced
 - FastAPI + uvicorn for the server
 - httpx for LLM API calls
@@ -215,7 +216,7 @@ The NextDraw software has no native paint-dipping support, so this project imple
 # Network and security
 - the server binds to localhost (127.0.0.1) on the Plotter Host. The GUI is reached from the dev machine through an SSH tunnel (`make tunnel`), so nothing is exposed on the shared LAN and the app needs no login of its own.
 - LAN access stays an explicit configuration option; enabling it would require adding authentication first.
-- SSH uses key-based authentication only. The Plotter Host's GitHub deploy key is read-only and limited to this repository.
+- SSH (dev machine to Plotter Host) uses key-based authentication only. The Plotter Host holds no GitHub credentials: it clones and fetches the public repository over HTTPS, so it can read but never push.
 - LLM-generated code only runs inside the sandbox described under Design generation.
 - **Only this machine's browser tab** may use the API (`src/axiom/local_only.py`, middleware). Binding to localhost does not stop other web pages in the same browser from sending requests:
   - *Host check*: only `localhost`, `127.0.0.1`, `::1`, the bind address and `server.allowed_hosts` are answered (421 otherwise). This stops DNS rebinding, where a page re-points its own domain to 127.0.0.1 and could then read the API and post JSON, e.g. a new LLM URL that would receive the API key.
