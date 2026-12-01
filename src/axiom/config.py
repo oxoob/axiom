@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DEFAULT_HOME = Path("~/axiom-data")
 DEFAULT_PORT = 8904
+# Tokens a thinking budget must leave of max_tokens for the answer itself (script and text).
+ANSWER_RESERVE_TOKENS = 2_000
 CONFIG_FILENAME = "config.yaml"
 
 
@@ -55,6 +57,7 @@ class ModelSettings(_Section):
 
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, ge=256, le=200_000)
+    thinking_budget: int | None = Field(default=None, ge=0, le=200_000)
     # Extra fields sent with every request for this model, for server-specific options,
     # e.g. {"chat_template_kwargs": {"enable_thinking": false}}.
     extra: dict[str, Any] = Field(default_factory=dict)
@@ -71,6 +74,9 @@ class LLMSettings(_Section):
     model: str | None = None
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int = Field(default=16_000, ge=256, le=200_000)
+    # Tokens of thinking before the model must write its answer, sent as the request field
+    # `thinking_budget` (oMLX); None = not sent (servers that don't know it may refuse it).
+    thinking_budget: int | None = Field(default=None, ge=0, le=200_000)
     timeout_s: float = Field(default=600, gt=0)  # per request; local models can be slow
     models: dict[str, ModelSettings] = Field(default_factory=dict)
 
@@ -80,8 +86,25 @@ class LLMSettings(_Section):
         return ModelSettings(
             temperature=own.temperature if own.temperature is not None else self.temperature,
             max_tokens=own.max_tokens or self.max_tokens,
+            thinking_budget=(
+                own.thinking_budget if own.thinking_budget is not None else self.thinking_budget
+            ),
             extra=own.extra,
         )
+
+    @model_validator(mode="after")
+    def _budgets_leave_room(self) -> LLMSettings:
+        """A thinking budget must leave max tokens room for the answer, for every model."""
+        for name in [None, *self.models]:
+            effective = self.for_model(name or "")  # "" = no entry: the section's values
+            budget, limit = effective.thinking_budget, effective.max_tokens or self.max_tokens
+            if budget is not None and budget > limit - ANSWER_RESERVE_TOKENS:
+                where = f" for {name}" if name else ""
+                raise ValueError(
+                    f"thinking budget {budget:,}{where} leaves too little of max tokens "
+                    f"{limit:,} for the answer: keep it at most {limit - ANSWER_RESERVE_TOKENS:,}"
+                )
+        return self
 
 
 class PersonaSettings(_Section):

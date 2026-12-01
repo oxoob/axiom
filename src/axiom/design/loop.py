@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from axiom.config import Settings
+from axiom.config import ModelSettings, Settings
 from axiom.design import prompts
 from axiom.design.reply import parse_reply
 from axiom.llm import (
@@ -33,6 +33,8 @@ from axiom.llm import (
     LLMCancelled,
     LLMClient,
     LLMError,
+    LLMRefused,
+    LLMTruncated,
     close_client,
     create_client,
     resolve_model,
@@ -54,8 +56,18 @@ from axiom.svg_check import check_svg
 logger = logging.getLogger(__name__)
 
 JobState = Literal["running", "done", "failed", "cancelled"]
+# "finishing": the answer was cut off at max tokens, and the model was asked to write it
+# from its notes so far (see DesignManager._ask).
 Phase = Literal[
-    "starting", "thinking", "writing", "running", "checking", "estimating", "rendering", "done"
+    "starting",
+    "thinking",
+    "finishing",
+    "writing",
+    "running",
+    "checking",
+    "estimating",
+    "rendering",
+    "done",
 ]
 Parent = int | Literal["latest"] | None
 JobKind = Literal["request", "edit"]
@@ -64,6 +76,8 @@ MAX_REFERENCED = 3  # other iterations "#n" mentioned in a request that are sent
 REASONING_TAIL = 4000  # reasoning sent with live snapshots
 MAX_REASONING_CHARS = 2_000_000  # reasoning stored with an iteration
 MAX_SCRIPT_CHARS = 200_000  # a hand-edited generator script
+FINISH_THINKING_BUDGET = 512  # thinking allowed when writing a cut-off answer from the notes
+CONTINUED = "\n\n[cut off at the limit; continued from these notes]\n\n"
 
 
 class DesignBusy(Exception):
@@ -82,6 +96,7 @@ class DesignJob:
     phase: Phase = "starting"
     attempt: int = 0
     max_attempts: int = 1
+    rescues: int = 0  # answers cut off at max tokens and then written from the notes
     started: float = field(default_factory=time.time)
     finished: float | None = None
     reply: str = ""  # current attempt's reply so far (streamed)
@@ -104,6 +119,7 @@ class DesignJob:
             "phase": self.phase,
             "attempt": self.attempt,
             "max_attempts": self.max_attempts,
+            "rescues": self.rescues,
             "started": self.started,
             "finished": self.finished,
             "elapsed_s": round((self.finished or time.time()) - self.started, 1),
@@ -316,7 +332,9 @@ class DesignManager:
             if job.cancel.is_set():
                 raise LLMCancelled("cancelled")
             self._update(job, attempt=attempt, phase="thinking", reply="", reasoning="")
-            raw, reasoning = self._ask(job, client, messages, model, model_settings)
+            raw, reasoning = self._ask(
+                job, client, messages, model, model_settings, robot=persona.robot_name
+            )
             reply = parse_reply(raw)
             if reply.script is None:
                 message = self.store.add_message(
@@ -376,9 +394,63 @@ class DesignManager:
         client: LLMClient,
         messages: list[ChatMessage],
         model: str,
-        model_settings: Any,
+        model_settings: ModelSettings,
+        robot: str = "The Robot",
     ) -> tuple[str, str]:
-        """One LLM answer, streamed into the job; returns (answer, reasoning)."""
+        """One LLM answer, streamed into the job; returns (answer, reasoning).
+
+        An answer cut off at max tokens (usually: all of it went to thinking) is rescued once:
+        the model gets its notes so far and is asked to write the answer now, with a small
+        thinking budget when one is configured (the server then supports it). The reasoning
+        of both requests is kept. Not a repair attempt: it finishes the same attempt.
+        """
+        try:
+            return self._stream(job, client, messages, model, model_settings)
+        except LLMTruncated as cut:
+            if job.cancel.is_set():
+                raise LLMCancelled("cancelled") from cut
+            self._system(
+                job,
+                f"{robot}'s answer was cut off at max tokens "
+                f"({model_settings.max_tokens:,}) while "
+                + ("writing" if cut.content.strip() else "thinking")
+                + f"; {robot} was asked to write it from its notes so far.",
+            )
+            self._update(job, phase="finishing", reply="", rescues=job.rescues + 1)
+            # A short thinking budget, also when none is configured: asked to stop thinking,
+            # models think again anyway (Qwen did, until cut off a second time). A server that
+            # refuses the field gets the request once more without it.
+            budget = model_settings.thinking_budget
+            short = min(
+                FINISH_THINKING_BUDGET, budget if budget is not None else FINISH_THINKING_BUDGET
+            )
+            finish = model_settings.model_copy(update={"thinking_budget": short})
+            follow_up: list[ChatMessage] = [
+                *messages,
+                {"role": "user", "content": prompts.finish_message(cut.reasoning, cut.content)},
+            ]
+            try:
+                try:
+                    raw, more = self._stream(job, client, follow_up, model, finish)
+                except LLMRefused:
+                    if budget is not None:
+                        raise  # configured by hand, so the server should know it
+                    raw, more = self._stream(job, client, follow_up, model, model_settings)
+            except LLMTruncated as again:
+                raise LLMTruncated(
+                    f"{again} (and again when asked to finish from its notes)"
+                ) from again
+            return raw, (cut.reasoning + CONTINUED + more)[:MAX_REASONING_CHARS]
+
+    def _stream(
+        self,
+        job: DesignJob,
+        client: LLMClient,
+        messages: list[ChatMessage],
+        model: str,
+        model_settings: ModelSettings,
+    ) -> tuple[str, str]:
+        """One streamed request; returns (answer, reasoning)."""
         parts: list[str] = []
         thinking: list[str] = []
         for chunk in client.chat(messages, model, model_settings, cancel=job.cancel):

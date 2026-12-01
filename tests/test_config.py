@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from axiom.config import DEFAULT_PORT, load_settings
+from axiom.config import DEFAULT_PORT, LLMSettings, load_settings
 
 
 def test_defaults_without_config_file(tmp_path: Path) -> None:
@@ -56,3 +56,14 @@ def test_plotter_backend_env_override(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("AXIOM_PLOTTER_BACKEND", "bogus")
     with pytest.raises(ValidationError):
         load_settings(tmp_path)
+
+
+def test_thinking_budget_falls_back_and_leaves_room_for_the_answer() -> None:
+    llm = LLMSettings(thinking_budget=12_000, models={"q": {"max_tokens": 30_000}})
+    assert llm.for_model("other").thinking_budget == 12_000
+    assert llm.for_model("q").thinking_budget == 12_000
+    assert LLMSettings(models={"q": {"thinking_budget": 0}}).for_model("q").thinking_budget == 0
+    with pytest.raises(ValidationError, match="thinking budget 15,000 leaves too little"):
+        LLMSettings(thinking_budget=15_000)
+    with pytest.raises(ValidationError, match="for q leaves too little of max tokens 4,000"):
+        LLMSettings(models={"q": {"max_tokens": 4_000, "thinking_budget": 3_000}})

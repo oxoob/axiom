@@ -26,6 +26,7 @@
   const PHASES: Record<string, string> = {
     starting: 'Starting…',
     thinking: 'Thinking…',
+    finishing: 'Writing the answer from its notes…',
     writing: 'Writing…',
     running: 'Running the generator…',
     checking: 'Checking the SVG…',

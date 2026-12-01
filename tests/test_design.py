@@ -1,14 +1,14 @@
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from axiom.config import ModelSettings, load_settings
 from axiom.design import DesignBusy, DesignManager, parse_reply
-from axiom.design.loop import MAX_SCRIPT_CHARS, compare_layers
+from axiom.design.loop import CONTINUED, MAX_SCRIPT_CHARS, compare_layers
 from axiom.design.prompts import system_prompt
-from axiom.llm import Chunk, FakeClient, LLMError
+from axiom.llm import Chunk, FakeClient, LLMCancelled, LLMError, LLMRefused, LLMTruncated
 from axiom.plotter import Estimate
 from axiom.plotter.models import model_info
 from axiom.projects import (
@@ -113,18 +113,30 @@ class Scripted:
 
     name = "scripted"
 
-    def __init__(self, *replies: str | Exception, gate: threading.Event | None = None) -> None:
+    def __init__(
+        self,
+        *replies: str | Exception,
+        gate: threading.Event | None = None,
+        on_chat: Callable[[int], None] | None = None,
+    ) -> None:
         self.replies = list(replies)
         self.requests: list[list[dict]] = []
+        self.settings: list[ModelSettings] = []
         self.gate = gate
+        self.on_chat = on_chat  # called with the request's index, before it is answered
 
     def models(self) -> list[str]:
         return ["scripted-model"]
 
     def chat(self, messages, model, settings: ModelSettings, cancel=None) -> Iterator[Chunk]:
         self.requests.append(messages)
+        self.settings.append(settings)
+        if self.on_chat is not None:
+            self.on_chat(len(self.requests) - 1)
         if self.gate is not None:
             self.gate.wait(5)
+        if cancel is not None and cancel.is_set():
+            raise LLMCancelled("cancelled")
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -283,6 +295,90 @@ def test_llm_error_is_recorded(env) -> None:
     assert job.state == "failed"
     assert "cannot reach" in (job.error or "")
     assert [m.role for m in store.conversation("demo")] == ["artist", "system"]
+
+
+def test_cut_off_answer_is_finished_from_its_notes(env) -> None:
+    settings, store = env
+    settings.llm.thinking_budget = 12_000
+    phases: list[str] = []
+    m: list[DesignManager] = []
+
+    def note_phase(index: int) -> None:
+        job = m[0].job("demo")
+        assert job is not None
+        phases.append(job.phase)
+
+    client = Scripted(
+        LLMTruncated("cut off at max_tokens (16000)", reasoning="long notes"),
+        good(),
+        on_chat=note_phase,
+    )
+    m.append(manager(env, client))
+    job = run_turn(m[0], "draw a circle")
+    assert job.state == "done", job.error
+    assert job.iterations == [1] and job.attempt == 1  # finished the attempt, not a repair
+    assert job.rescues == 1 and job.snapshot()["rescues"] == 1
+    assert phases == ["thinking", "finishing"]
+    # the follow-up carries the notes, with a short thinking budget
+    assert client.requests[1][:-1] == client.requests[0]
+    assert "<notes>\nlong notes\n</notes>" in client.requests[1][-1]["content"]
+    assert [s.thinking_budget for s in client.settings] == [12_000, 512]
+    # both parts of the reasoning are kept with the iteration
+    reasoning = store.iteration_file("demo", 1, "reasoning").read_text()
+    assert reasoning == "long notes" + CONTINUED + "thinking"
+    conversation = store.conversation("demo")
+    assert [x.role for x in conversation] == ["artist", "system", "robot"]
+    assert "cut off at max tokens (16,000) while thinking" in conversation[1].text
+
+
+def test_finishing_sends_a_short_budget_even_without_one(env) -> None:
+    client = Scripted(LLMTruncated("cut off", reasoning="notes"), good())
+    job = run_turn(manager(env, client), "draw")
+    assert job.state == "done", job.error
+    assert [s.thinking_budget for s in client.settings] == [None, 512]
+
+
+def test_finishing_retries_without_the_budget_when_the_server_refuses_it(env) -> None:
+    refused = LLMRefused("LLM server answered HTTP 400: unknown field thinking_budget", 400)
+    client = Scripted(LLMTruncated("cut off", reasoning="notes"), refused, good())
+    job = run_turn(manager(env, client), "draw")
+    assert job.state == "done", job.error
+    assert [s.thinking_budget for s in client.settings] == [None, 512, None]
+
+
+def test_a_configured_budget_is_not_dropped_when_refused(env) -> None:
+    settings, _ = env
+    settings.llm.thinking_budget = 4_000
+    refused = LLMRefused("LLM server answered HTTP 400: no", 400)
+    client = Scripted(LLMTruncated("cut off", reasoning="notes"), refused, good())
+    job = run_turn(manager(env, client), "draw")
+    assert job.state == "failed" and "HTTP 400" in (job.error or "")
+    assert len(client.settings) == 2
+
+
+def test_cut_off_twice_fails(env) -> None:
+    _, store = env
+    cut = [LLMTruncated("cut off", reasoning=r) for r in "ab"]
+    client = Scripted(*cut)
+    job = run_turn(manager(env, client), "draw")
+    assert job.state == "failed"
+    assert "again when asked to finish from its notes" in (job.error or "")
+    assert store.iterations("demo") == []
+
+
+def test_cancel_while_finishing(env) -> None:
+    _, store = env
+    m: list[DesignManager] = []
+
+    def cancel_second(index: int) -> None:
+        if index == 1:
+            m[0].cancel("demo")
+
+    client = Scripted(LLMTruncated("cut off", reasoning="notes"), good(), on_chat=cancel_second)
+    m.append(manager(env, client))
+    job = run_turn(m[0], "draw")
+    assert job.state == "cancelled"
+    assert store.iterations("demo") == []
 
 
 def test_one_turn_at_a_time_and_cancel(env) -> None:

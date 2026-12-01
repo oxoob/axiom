@@ -23,8 +23,9 @@ or try it without a model: `AXIOM_LLM_BACKEND=fake make dev-api`.
 
 ### Comparing LLM models
 
-`scripts/bench_models.py` runs representative design turns (cases in `scripts/bench/cases.yaml`)
-against several models and writes a report to `bench-out/<time>/report.html`: success, repairs,
+`scripts/bench_models.py` runs representative design turns (cases in `scripts/bench/cases.yaml`,
+plus `scripts/bench/private-cases.yaml` when present: git-ignored, for cases that must stay out
+of future training data; copy it to the Plotter Host by hand) against several models and writes a report to `bench-out/<time>/report.html`: success, repairs,
 thinking and total time, reasoning length, keep-intact and layer checks, oMLX memory, and a
 blind A/B sheet to judge the drawings. `--home` is the data folder with the LLM settings.
 On oMLX it loads one model at a time (other models are unloaded during the run and loaded

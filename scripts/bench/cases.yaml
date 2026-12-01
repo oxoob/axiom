@@ -1,6 +1,11 @@
 # Benchmark cases for scripts/bench_models.py: one design turn each, representative of
 # real use. Every case runs in a fresh project; a case with `start` first gets that script
-# as iteration #1, and the request builds on it.
+# as iteration #1, and the request builds on it. The cases favour interpretation (composing,
+# reading a request, building on a drawing) over reproducing a known formula.
+#
+# This file is public, so future models may be trained on it. Cases that must stay unseen
+# go in scripts/bench/private-cases.yaml (git-ignored, same format, loaded automatically
+# when present; copy it to the Plotter Host by hand). Vary them between comparisons.
 #
 # Fields:
 #   id, title          short name, description
@@ -10,6 +15,9 @@
 #   expect_layers      optional: layers the drawing should use
 #   keep_intact        true: everything iteration #1 drew must still be there
 #   ambiguous          true: the reply should state the reading it chose
+#   checklist          optional: points to tick per drawing in the report's blind comparison
+#   control            true: a well-known public test, likely in training data; the report
+#                      shows checklist scores for control cases apart from the others
 
 defaults:
   size: {width_mm: 200, height_mm: 200}
@@ -17,15 +25,16 @@ defaults:
     - {layer: 1, kind: pen, name: Micron 0.3, width_mm: 0.3, color: "#111111"}
 
 cases:
-  - id: rose
-    title: Simple fresh start (baseline)
-    request: A rose curve with 7 petals, as large as fits with a 15 mm margin.
-
-  - id: phyllotaxis
-    title: Mathematical construction
-    request: >-
-      Phyllotaxis: 600 small circles placed with the golden angle, spiralling out from the
-      centre; the circles grow with their distance from the centre.
+  - id: pelican
+    title: Known public test (control)
+    control: true
+    request: A pelican riding a bicycle, as a line drawing.
+    checklist:
+      - Two wheels on the ground, joined by one connected frame
+      - Pedals between the wheels, at the bottom of the frame
+      - Recognisably a pelican (long beak with a pouch)
+      - The pelican sits on the saddle, feet towards the pedals
+      - One scene, not a bird drawn next to a bicycle
 
   - id: hatching
     title: Tone through hatching, with a hole

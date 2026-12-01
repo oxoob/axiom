@@ -9,6 +9,7 @@ from axiom.llm import (
     FakeClient,
     LLMCancelled,
     LLMError,
+    LLMRefused,
     LLMTruncated,
     OpenAIClient,
     ThinkSplitter,
@@ -69,15 +70,31 @@ def test_cut_off_answer_is_an_error() -> None:
         ]
         return httpx.Response(200, content=("\n\n".join(lines) + "\n\n").encode())
 
-    with pytest.raises(LLMTruncated, match=r"cut off at max_tokens \(500\)"):
+    with pytest.raises(LLMTruncated, match=r"cut off at max_tokens \(500\)") as cut:
         list(client_for(handler).chat([], "m", ModelSettings(max_tokens=500)))
+    assert cut.value.reasoning == "hmm " * 50  # what came before the cut is kept
+    assert cut.value.content == ""
+
+
+def test_thinking_budget_is_sent_only_when_set() -> None:
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, content=sse({"content": "ok"}))
+
+    client = client_for(handler)
+    list(client.chat([], "m", ModelSettings(max_tokens=16_000, thinking_budget=12_000)))
+    list(client.chat([], "m", ModelSettings(max_tokens=16_000)))
+    assert bodies[0]["thinking_budget"] == 12_000
+    assert "thinking_budget" not in bodies[1]
 
 
 def test_http_errors_are_explained() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": {"message": "invalid key"}})
 
-    with pytest.raises(LLMError, match=r"HTTP 401 \(check the API key\): invalid key"):
+    with pytest.raises(LLMRefused, match=r"HTTP 401 \(check the API key\): invalid key"):
         list(client_for(handler).chat([], "m", ModelSettings()))
     with pytest.raises(LLMError, match="401"):
         client_for(handler).models()

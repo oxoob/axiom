@@ -17,6 +17,7 @@
     name: string
     temperature: string
     max_tokens: string
+    thinking_budget: string
     extra: string
   }
 
@@ -24,6 +25,7 @@
   let error = $state<string | null>(null)
   let llm = $state<LLMInput | null>(null)
   let temperature = $state('')
+  let thinkingBudget = $state('')
   let apiKey = $state('')
   let removeKey = $state(false)
   let rows = $state<ModelRow[]>([])
@@ -40,6 +42,7 @@
     const { api_key_set, api_key_from_env, backend_from_env, ...rest } = c.llm
     llm = structuredClone(rest)
     temperature = rest.temperature == null ? '' : String(rest.temperature)
+    thinkingBudget = rest.thinking_budget == null ? '' : String(rest.thinking_budget)
     apiKey = ''
     removeKey = false
     rows = Object.entries(rest.models).map(([name, m]) => toRow(name, m))
@@ -52,6 +55,7 @@
       name,
       temperature: m.temperature == null ? '' : String(m.temperature),
       max_tokens: m.max_tokens == null ? '' : String(m.max_tokens),
+      thinking_budget: m.thinking_budget == null ? '' : String(m.thinking_budget),
       extra: Object.keys(m.extra ?? {}).length ? JSON.stringify(m.extra) : '',
     }
   }
@@ -93,9 +97,11 @@
       const settings = {
         temperature: numberOrNull(row.temperature, `${row.name} temperature`),
         max_tokens: numberOrNull(row.max_tokens, `${row.name} max tokens`),
+        thinking_budget: numberOrNull(row.thinking_budget, `${row.name} thinking budget`),
         extra,
       }
-      if (settings.temperature != null || settings.max_tokens != null || Object.keys(extra).length) {
+      const set = [settings.temperature, settings.max_tokens, settings.thinking_budget].some((v) => v != null)
+      if (set || Object.keys(extra).length) {
         models[row.name.trim()] = settings
       }
     }
@@ -103,6 +109,7 @@
       ...llm,
       model: llm.model || null,
       temperature: numberOrNull(temperature, 'Temperature'),
+      thinking_budget: numberOrNull(thinkingBudget, 'Thinking budget'),
       models,
       api_key: removeKey ? '' : apiKey ? apiKey : null,
     }
@@ -136,7 +143,7 @@
 
   function addRow(name = '') {
     if (name && rows.some((r) => r.name === name)) return
-    rows = [...rows, { name, temperature: '', max_tokens: '', extra: '' }]
+    rows = [...rows, { name, temperature: '', max_tokens: '', thinking_budget: '', extra: '' }]
   }
 </script>
 
@@ -206,6 +213,15 @@
           <input type="number" min="256" max="200000" bind:value={llm.max_tokens} />
         </label>
         <label class="field">
+          <span>Thinking budget (tokens)</span>
+          <input
+            bind:value={thinkingBudget}
+            inputmode="numeric"
+            placeholder="none"
+            title="oMLX: the model stops thinking after this many tokens and writes its answer. Leave empty for servers that don't support it."
+          />
+        </label>
+        <label class="field">
           <span>Timeout (s)</span>
           <input type="number" min="1" bind:value={llm.timeout_s} />
         </label>
@@ -215,7 +231,7 @@
       {#if rows.length}
         <table>
           <thead>
-            <tr><th>Model</th><th>Temperature</th><th>Max tokens</th><th>Extra request fields (JSON)</th><th></th></tr>
+            <tr><th>Model</th><th>Temperature</th><th>Max tokens</th><th>Thinking budget</th><th>Extra request fields (JSON)</th><th></th></tr>
           </thead>
           <tbody>
             {#each rows as row, i (i)}
@@ -223,6 +239,7 @@
                 <td><input list="model-names" bind:value={row.name} placeholder="model name" /></td>
                 <td><input bind:value={row.temperature} inputmode="decimal" class="short" /></td>
                 <td><input bind:value={row.max_tokens} inputmode="numeric" class="short" /></td>
+                <td><input bind:value={row.thinking_budget} inputmode="numeric" class="short" /></td>
                 <td><input bind:value={row.extra} placeholder={'{"top_k": 20}'} /></td>
                 <td><button class="danger" onclick={() => (rows = rows.filter((_, j) => j !== i))} title="Remove">✕</button></td>
               </tr>

@@ -38,8 +38,22 @@ class Chunk:
     finish_reason: str | None = None
 
 
+class LLMRefused(LLMError):
+    """The server refused the request (HTTP 4xx), e.g. a field it doesn't know."""
+
+    def __init__(self, message: str, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class LLMTruncated(LLMError):
-    """The answer hit the max_tokens limit (often: all of it went to reasoning)."""
+    """The answer hit the max_tokens limit (often: all of it went to reasoning). Carries what
+    was received before the cut, so the caller can keep it."""
+
+    def __init__(self, message: str, reasoning: str = "", content: str = "") -> None:
+        super().__init__(message)
+        self.reasoning = reasoning
+        self.content = content
 
 
 ChatMessage = dict[str, str]  # {"role": "system" | "user" | "assistant", "content": "..."}
@@ -167,26 +181,40 @@ class OpenAIClient:
             "messages": messages,
             "stream": True,
             "max_tokens": settings.max_tokens,
+            # oMLX: stop thinking after this many tokens and write the answer. Only sent when
+            # set: servers that don't know the field may refuse the request.
+            **(
+                {"thinking_budget": settings.thinking_budget}
+                if settings.thinking_budget is not None
+                else {}
+            ),
             **settings.extra,
         }
         if settings.temperature is not None:
             body["temperature"] = settings.temperature
         splitter = ThinkSplitter()
+        received = Chunk()  # everything so far, for LLMTruncated
         try:
             with self._client.stream("POST", "chat/completions", json=body) as response:
                 if response.status_code >= 400:
                     response.read()
-                    raise LLMError(_http_error(response))
+                    raise _http_failure(response)
                 for line in response.iter_lines():
                     if cancel is not None and cancel.is_set():
                         raise LLMCancelled("cancelled")
                     chunk = self._parse_line(line, splitter)
                     if chunk is None:
                         break
+                    received.content += chunk.content
+                    received.reasoning += chunk.reasoning
                     if chunk.finish_reason == "length":
+                        rest = splitter.flush()
                         raise LLMTruncated(
                             f"the answer was cut off at max_tokens ({settings.max_tokens}): raise "
-                            "Max tokens for this model in the configuration, or let it think less"
+                            "Max tokens for this model in the configuration, or set a thinking "
+                            "budget",
+                            reasoning=received.reasoning + rest.reasoning,
+                            content=received.content + rest.content,
                         )
                     if chunk.content or chunk.reasoning:
                         yield chunk
@@ -239,6 +267,13 @@ class OpenAIClient:
             return response.json()
         except ValueError as exc:
             raise LLMError("the LLM server did not answer with JSON") from exc
+
+
+def _http_failure(response: httpx.Response) -> LLMError:
+    """The error for an HTTP error answer: LLMRefused for 4xx, LLMError otherwise."""
+    if 400 <= response.status_code < 500:
+        return LLMRefused(_http_error(response), response.status_code)
+    return LLMError(_http_error(response))
 
 
 def _http_error(response: httpx.Response) -> str:
@@ -360,7 +395,8 @@ def generate(d):
 
 class FakeClient:
     """Canned replies: picks a shape from keywords; "break" first answers with a broken
-    script (to show the automatic repair), "fail" keeps failing; a "?" asks a question."""
+    script (to show the automatic repair), "fail" keeps failing; "truncate" first runs out of
+    max tokens while thinking (to show the rescue); a "?" asks a question."""
 
     name = "fake"
 
@@ -377,6 +413,16 @@ class FakeClient:
         settings: ModelSettings,
         cancel: threading.Event | None = None,
     ) -> Iterator[Chunk]:
+        last = messages[-1]["content"]
+        if "truncate" in last.rsplit("Request:", 1)[-1].lower().split():
+            for step in ("Choosing a shape from the request.", " Weighing every option again…"):
+                if self.delay_s:
+                    time.sleep(self.delay_s * 20)
+                yield Chunk(reasoning=step)
+            raise LLMTruncated(
+                f"the answer was cut off at max_tokens ({settings.max_tokens})",
+                reasoning="Choosing a shape from the request. Weighing every option again…",
+            )
         text = self._reply(messages)
         yield Chunk(reasoning="Choosing a shape from the request.")
         for piece in re.findall(r"\s*\S+", text):
@@ -390,12 +436,15 @@ class FakeClient:
         last = messages[-1]["content"]
         request = last.rsplit("Request:", 1)[-1].lower()
         repairing = "failed" in last.lower() and "fix" in last.lower()
+        finishing = "cut off at the length limit" in last.lower()
         first_request = (
             next((m["content"] for m in reversed(messages) if "Request:" in m["content"]), last)
             .rsplit("Request:", 1)[-1]
             .lower()
         )
-        if repairing:
+        if finishing:
+            request = first_request
+        elif repairing:
             if "fail" in first_request.split():
                 return f"Still broken.\n\nSummary: broken again\n\n```python\n{_BROKEN}```"
             request = first_request

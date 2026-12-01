@@ -46,3 +46,5 @@ spike-out/
 
 # Model benchmark runs (scripts/bench_models.py)
 /bench-out/
+# Benchmark cases that must stay out of public training data
+/scripts/bench/private-cases.yaml

@@ -34,6 +34,9 @@ llm:
   model: null
   temperature: null   # null = the server's default
   max_tokens: 16000   # room for reasoning models
+  # oMLX: tokens of thinking before the model must write its answer; null = not sent (other
+  # servers may refuse the field). Must leave at least 2000 of max_tokens for the answer.
+  thinking_budget: null
   timeout_s: 600
   # per-model overrides, e.g.:
   # models:
@@ -41,6 +44,9 @@ llm:
   #     temperature: 0.7
   #     max_tokens: 30000
   #     extra: {top_k: 20}   # extra request fields for this model
+  #   Qwen3.8-27B-8bit:
+  #     max_tokens: 16000
+  #     thinking_budget: 12000   # stops runaway thinking; a cut-off answer is still rescued
   models: {}
 
 persona:

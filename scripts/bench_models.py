@@ -2,8 +2,13 @@
 
     uv run python scripts/bench_models.py --dry-run        # show the plan, run nothing
     uv run python scripts/bench_models.py                  # 4-bit vs 8-bit Qwen, 2 runs
-    uv run python scripts/bench_models.py --models A B --runs 3 --cases rose,hilbert
+    uv run python scripts/bench_models.py --models A B --runs 3 --cases pelican,hilbert
     uv run python scripts/bench_models.py --report-only bench-out/20261124-1700
+
+Cases: scripts/bench/cases.yaml (public), plus scripts/bench/private-cases.yaml when present:
+git-ignored, for cases that must stay out of future models' training data (copy it to the
+Plotter Host by hand). Cases can carry a checklist, ticked per drawing in the report's blind
+comparison; "control" cases are well-known public tests, scored apart from the others.
 
 One model in two configurations (e.g. oMLX's MTP off and on, changed in oMLX between the
 runs): name each run with --label and add the second to the first's folder with --append:
@@ -75,6 +80,9 @@ if TYPE_CHECKING:
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES_FILE = ROOT / "scripts" / "bench" / "cases.yaml"
+# Cases kept out of the public repository (and so out of future training data): git-ignored,
+# same format, used by default when present.
+PRIVATE_CASES_FILE = ROOT / "scripts" / "bench" / "private-cases.yaml"
 DEFAULT_MODELS = ["Qwen3.8-27B-4bit", "Qwen3.8-27B-8bit"]
 POLL_S = 0.25
 NA = "-"  # no value
@@ -97,17 +105,25 @@ class Case:
     expect_layers: list[int] | None = None
     keep_intact: bool = False
     ambiguous: bool = False
+    checklist: list[str] = field(default_factory=list)
+    control: bool = False  # a well-known public test, likely in the models' training data
+    private: bool = False  # from a private cases file
     start_svg: str | None = field(default=None, repr=False)
 
 
-def load_cases(path: Path, only: list[str] | None) -> list[Case]:
-    data = yaml.safe_load(path.read_text())
-    defaults = data.get("defaults", {})
-    cases = []
-    for raw in data["cases"]:
-        merged = {**defaults, **raw}
-        cases.append(
-            Case(
+def default_cases_files() -> list[Path]:
+    return [CASES_FILE, *([PRIVATE_CASES_FILE] if PRIVATE_CASES_FILE.exists() else [])]
+
+
+def load_cases(paths: list[Path], only: list[str] | None) -> list[Case]:
+    """The cases of one or more files, in order; each file has its own defaults."""
+    cases: list[Case] = []
+    for path in paths:
+        data = yaml.safe_load(path.read_text()) or {}
+        defaults = data.get("defaults", {})
+        for raw in data.get("cases") or []:
+            merged = {**defaults, **raw}
+            case = Case(
                 id=merged["id"],
                 title=merged.get("title", merged["id"]),
                 request=" ".join(str(merged["request"]).split()),
@@ -117,8 +133,13 @@ def load_cases(path: Path, only: list[str] | None) -> list[Case]:
                 expect_layers=merged.get("expect_layers"),
                 keep_intact=bool(merged.get("keep_intact")),
                 ambiguous=bool(merged.get("ambiguous")),
+                checklist=[" ".join(str(item).split()) for item in merged.get("checklist") or []],
+                control=bool(merged.get("control")),
+                private=path.resolve() != CASES_FILE.resolve(),
             )
-        )
+            if any(c.id == case.id for c in cases):
+                raise SystemExit(f"case {case.id!r} appears twice ({path})")
+            cases.append(case)
     if only:
         unknown = set(only) - {c.id for c in cases}
         if unknown:
@@ -306,6 +327,7 @@ def bench_settings(source: LLMSettings, models: list[str], args: argparse.Namesp
     sampling = ModelSettings(
         temperature=args.temperature,
         max_tokens=args.max_tokens,
+        thinking_budget=args.thinking_budget,
         extra={"top_p": args.top_p, "top_k": args.top_k},
     )
     llm = source.model_dump(mode="json")
@@ -433,6 +455,8 @@ def run_once(
         "reasoning_chars": reasoning,
         "output_chars": output,
         "output_cps": round(output / generating, 1) if generating > 1 else None,
+        # Cut off at max tokens and written from its notes (DesignManager._ask).
+        "rescued": bool(snapshot.get("rescues")),
         "error": (snapshot.get("error") or (final.error if final else None) or "")[-300:],
         "reply": reply,
         "summary": final.summary if final else "",
@@ -463,14 +487,22 @@ def run_once(
 
 
 def run_bench(args: argparse.Namespace) -> None:
-    cases = load_cases(args.cases_file, args.cases)
+    cases = load_cases(args.cases_file or default_cases_files(), args.cases)
     source = load_settings(args.home).llm if args.home else load_settings().llm
     runs = list(plan(cases, args.models, args.runs))
     print(f"{len(cases)} cases × {len(args.models)} models × {args.runs} runs = {len(runs)} turns")
+    private = [c.id for c in cases if c.private]
+    public = [c.id for c in cases if not c.private]
+    print(
+        f"cases: {', '.join(public) or 'none public'}"
+        + (f"; private: {len(private)} ({', '.join(private)})" if private else "; no private cases")
+    )
     print(f"models: {', '.join(args.models)}" + (f" (as {args.label})" if args.label else ""))
     print(
         f"sampling: temperature {args.temperature}, top_p {args.top_p}, top_k {args.top_k}, "
-        f"max_tokens {args.max_tokens}; LLM server {source.base_url} ({source.backend})"
+        f"max_tokens {args.max_tokens}"
+        + (f", thinking_budget {args.thinking_budget}" if args.thinking_budget is not None else "")
+        + f"; LLM server {source.base_url} ({source.backend})"
     )
     print(
         f"rough duration: ~{len(runs) * GUESS_MINUTES_PER_RUN // 60} h "
@@ -502,6 +534,8 @@ def run_bench(args: argparse.Namespace) -> None:
         "top_k": args.top_k,
         "max_tokens": args.max_tokens,
     }
+    if args.thinking_budget is not None:  # only when set, so older runs can still be appended to
+        sampling["thinking_budget"] = args.thinking_budget
     case_list = [{k: v for k, v in vars(c).items() if k != "start_svg"} for c in cases]
     meta: dict[str, Any]
     if args.append:
@@ -648,7 +682,7 @@ def loop(
 CSV_FIELDS = [
     "case", "model", "run", "state", "final_ok", "first_try_ok", "attempts", "iterations",
     "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "output_chars",
-    "output_cps", "model_id", "keep_intact",
+    "output_cps", "rescued", "model_id", "keep_intact",
     "layers_ok", "stated_reading", "check_warnings", "estimate_s", "points",
     "llm_model_gb", "llm_loaded_gb", "llm_server_peak_gb", "other_models",
     "summary", "reply", "error", "svg",
@@ -702,6 +736,7 @@ def model_rows(
                 pct([r["first_try_ok"] for r in rs]),
                 pct([r["final_ok"] for r in rs]),
                 f"{statistics.mean(r['attempts'] for r in rs):.1f}" if rs else NA,
+                str(sum(bool(r.get("rescued")) for r in rs)),
                 med([r["total_s"] for r in rs]),
                 med([r["thinking_s"] for r in rs]),
                 med([r["writing_s"] for r in rs]),
@@ -752,7 +787,7 @@ def write_report(out: Path) -> None:
     }[meta.get("memory_measure", "resident")]
     summary = table(
         [
-            "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)",
+            "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)", "Rescued",
             "Total s (median)", "Thinking s", "Writing s", "Reasoning chars", "Output ch/s",
             "Kept #1 intact", "Stated reading", "Layers used", "Model GB (oMLX)",
             "Loaded GB", "Peak GB",
@@ -779,9 +814,16 @@ def write_report(out: Path) -> None:
             "them (or memory a just-unloaded model had not yet released)."
         )
     case_ids = list(dict.fromkeys(r["case"] for r in results))
+    cases = {c["id"]: c for c in meta["cases"]}
+
+    def case_name(case_id: str) -> str:
+        case = cases.get(case_id, {})
+        marks = [m for m in ("control", "private") if case.get(m)]
+        return case_id + (f" ({', '.join(marks)})" if marks else "")
+
     per_case_rows = []
     for case_id in case_ids:
-        row = [case_id]
+        row = [case_name(case_id)]
         for model in models:
             rs = [r for r in results if r["case"] == case_id and r["model"] == model]
             row.append(
@@ -794,7 +836,6 @@ def write_report(out: Path) -> None:
 
     # Blind sheet: per case and run, the models' drawings as A/B in a random order.
     rng = random.Random(meta.get("started", "axiom"))
-    cases = {c["id"]: c for c in meta["cases"]}
     pairs_html, key = [], {}
     runs = sorted({r["run"] for r in results})
     for case_id in case_ids:
@@ -806,9 +847,16 @@ def write_report(out: Path) -> None:
             rng.shuffle(order)
             pair = f"{case_id}-r{run}"
             key[pair] = order
+            case = cases.get(case_id, {})
+            control = "1" if case.get("control") else "0"
             cells = []
-            for label, model in zip("AB", order, strict=False):
+            for slot, (label, model) in enumerate(zip("AB", order, strict=False)):
                 r = rs[model]
+                checks = "".join(
+                    f'<label><input type="checkbox" class="check" data-pair="{pair}" '
+                    f'data-slot="{slot}" data-control="{control}"> {html.escape(item)}</label>'
+                    for item in case.get("checklist") or []
+                )
                 image = (
                     f'<img src="{html.escape(r["svg"])}" alt="{label}">'
                     if r["svg"]
@@ -816,15 +864,16 @@ def write_report(out: Path) -> None:
                 )
                 cells.append(
                     f"<figure><figcaption><b>{label}</b></figcaption>{image}"
-                    f'<p class="reply">{html.escape(r["reply"])}</p></figure>'
+                    + (f'<div class="checklist">{checks}</div>' if checks else "")
+                    + f'<p class="reply">{html.escape(r["reply"])}</p></figure>'
                 )
             choices = "".join(
                 f'<label><input type="radio" name="{pair}" value="{v}"> {t}</label>'
                 for v, t in (("A", "A better"), ("=", "equal"), ("B", "B better"))
             )
-            request = html.escape(cases.get(case_id, {}).get("request", ""))
+            request = html.escape(case.get("request", ""))
             pairs_html.append(
-                f'<section class="pair"><h3>{html.escape(case_id)} · run {run}</h3>'
+                f'<section class="pair"><h3>{html.escape(case_name(case_id))} · run {run}</h3>'
                 f'<p class="request">{request}</p><div class="images">{"".join(cells)}</div>'
                 f'<div class="choices">{choices}</div></section>'
             )
@@ -850,6 +899,7 @@ img, .none {{ width: 100%; aspect-ratio: 1; object-fit: contain; background: #ff
   border: 1px solid #ccc; display: flex; align-items: center; justify-content: center; }}
 .request, .reply {{ font-size: 0.9rem; color: #555; }}
 .choices {{ display: flex; gap: 1.5rem; margin-top: 0.5rem; }}
+.checklist {{ display: grid; gap: 0.15rem; margin: 0.4rem 0; font-size: 0.9rem; }}
 #tally {{ font-weight: 600; }}
 </style></head><body>
 <h1>Model benchmark</h1>
@@ -857,13 +907,16 @@ img, .none {{ width: 100%; aspect-ratio: 1; object-fit: contain; background: #ff
 load and warm-up (median): {warm}</p>
 <h2>Per model</h2>{summary}
 <p><small>OK = the final iteration runs and passes the plotter check. Attempts include automatic
-repairs. Times are medians. "Kept #1 intact" = share of iteration #1's paths still present
+repairs. Times are medians. "Rescued" = turns cut off at max tokens that then wrote their
+answer from the notes so far. "Kept #1 intact" = share of iteration #1's paths still present
 (follow-up cases). "Stated reading" = the reply names the reading it chose (ambiguous case).
 "Layers used" = all expected layers drawn. {html.escape(memory_note)}</small></p>
 <h2>Per case</h2>{per_case}
 <h2>Blind comparison</h2>
-<p>Judge each pair on how well the drawing matches the request, then reveal which model
-was which. The choices are not saved.</p>
+<p>Judge each pair on how well the drawing matches the request, and tick the checklist points
+each drawing meets, then reveal which model was which. The choices are not saved.
+Control cases are well-known public tests that models may have been trained on: a model that
+scores clearly better there than on the other cases has likely learned that test.</p>
 {"".join(pairs_html) or "<p>Needs at least two models.</p>"}
 <p><button id="reveal">Reveal and count</button> <span id="tally"></span></p>
 <script>
@@ -880,8 +933,21 @@ document.getElementById('reveal').onclick = () => {{
     const model = order[choice.value === 'A' ? 0 : 1];
     wins[model] = (wins[model] || 0) + 1;
   }}
+  const score = {{}};  // model -> {{fresh: [ticked, points], control: [ticked, points]}}
+  for (const box of document.querySelectorAll('input.check')) {{
+    const model = key[box.dataset.pair][Number(box.dataset.slot)];
+    const kind = box.dataset.control === '1' ? 'control' : 'fresh';
+    const s = (score[model] ||= {{fresh: [0, 0], control: [0, 0]}})[kind];
+    s[0] += box.checked ? 1 : 0; s[1] += 1;
+  }}
+  const part = ([n, of]) => `${{n}}/${{of}} (${{Math.round((100 * n) / of)}}%)`;
+  const checklist = Object.entries(score).map(([m, s]) => `${{m}}: ` + [
+    s.fresh[1] ? `fresh ${{part(s.fresh)}}` : '',
+    s.control[1] ? `control ${{part(s.control)}}` : '',
+  ].filter(Boolean).join(', ')).join(' · ');
   document.getElementById('tally').textContent = Object.entries(wins)
-    .map(([m, n]) => `${{m}}: ${{n}}`).join(' · ') + ` · equal: ${{equal}} · not judged: ${{open}}`;
+    .map(([m, n]) => `${{m}}: ${{n}}`).join(' · ') + ` · equal: ${{equal}} · not judged: ${{open}}`
+    + (checklist ? ` — checklist: ${{checklist}}` : '');
 }};
 </script>
 </body></html>
@@ -898,7 +964,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--models", nargs="+", default=DEFAULT_MODELS)
     parser.add_argument("--runs", type=int, default=2, help="runs per case and model")
     parser.add_argument("--cases", type=lambda s: s.split(","), help="comma-separated case ids")
-    parser.add_argument("--cases-file", type=Path, default=CASES_FILE)
+    parser.add_argument(
+        "--cases-file", type=Path, action="append",
+        help=f"cases file (repeatable; default {CASES_FILE.name}, plus "
+        f"{PRIVATE_CASES_FILE.name} when present)",
+    )  # fmt: skip
     parser.add_argument("--home", type=Path, help="axiom data folder with the LLM settings")
     parser.add_argument("--out", type=Path, help="run folder (default bench-out/<time>)")
     parser.add_argument("--timeout", type=float, default=1200, help="seconds per turn")
@@ -906,6 +976,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--top-p", type=float, default=0.95)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--max-tokens", type=int, default=16_000)
+    parser.add_argument(
+        "--thinking-budget", type=int, metavar="TOKENS",
+        help="oMLX: tokens of thinking before the answer (default: none)",
+    )  # fmt: skip
     parser.add_argument(
         "--memory-budget", type=float, default=16, metavar="GB",
         help="mark models whose own peak memory (oMLX's minus its base) exceeds this; 0: none",

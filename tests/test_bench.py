@@ -27,20 +27,22 @@ def load_bench():
 
 def test_cases_file_is_valid() -> None:
     bench = load_bench()
-    cases = bench.load_cases(bench.CASES_FILE, None)
+    cases = bench.load_cases([bench.CASES_FILE], None)
     assert len(cases) >= 5
     assert any(c.keep_intact for c in cases) and any(c.ambiguous for c in cases)
+    assert any(c.control and c.checklist for c in cases)
+    assert not any(c.private for c in cases)
     bench.prepare_starts(cases)  # every start script runs and gives an SVG
     assert all(c.start_svg for c in cases if c.start)
 
 
 def test_models_alternate() -> None:
     bench = load_bench()
-    cases = bench.load_cases(bench.CASES_FILE, ["rose", "hilbert"])
+    cases = bench.load_cases([bench.CASES_FILE], ["pelican", "hilbert"])
     order = [(run, case.id, model) for run, case, model in bench.plan(cases, ["a", "b"], 2)]
     assert order[:4] == [
-        (1, "rose", "a"),
-        (1, "rose", "b"),
+        (1, "pelican", "a"),
+        (1, "pelican", "b"),
         (1, "hilbert", "b"),
         (1, "hilbert", "a"),
     ]
@@ -55,10 +57,10 @@ def test_bench_run_with_the_fake_llm(tmp_path: Path, monkeypatch: pytest.MonkeyP
     out = tmp_path / "run"
     bench.main(
         ["--home", str(tmp_path / "home"), "--models", "fake-robot", "--runs", "1",
-         "--cases", "rose,keep-intact", "--out", str(out)]
+         "--cases", "pelican,keep-intact", "--out", str(out)]
     )  # fmt: skip
     results = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
-    assert [r["case"] for r in results] == ["rose", "keep-intact"]
+    assert [r["case"] for r in results] == ["pelican", "keep-intact"]
     assert all(r["final_ok"] and r["svg"] for r in results)
     assert results[1]["keep_intact"] == 0.0  # the fake LLM replaces the drawing
     assert (out / "report.html").read_text().count("<tr>") >= 3
@@ -159,7 +161,7 @@ def test_one_model_in_two_configurations_with_labels(
     bench = load_bench()
     out = tmp_path / "run"
     common = ["--home", str(tmp_path / "home"), "--models", "fake-robot", "--runs", "1",
-              "--cases", "rose", "--out", str(out)]  # fmt: skip
+              "--cases", "pelican", "--out", str(out)]  # fmt: skip
     bench.main([*common, "--label", "plain"])
     with pytest.raises(SystemExit):
         bench.main([*common, "--label", "mtp"])
@@ -181,8 +183,8 @@ def test_one_model_in_two_configurations_with_labels(
     report = (out / "report.html").read_text()
     assert "Output ch/s" in report and "<td>plain</td>" in report and "<td>mtp</td>" in report
     assert sorted(p.name for p in (out / "svg").iterdir()) == [
-        "rose-r1-mtp.svg",
-        "rose-r1-plain.svg",
+        "pelican-r1-mtp.svg",
+        "pelican-r1-plain.svg",
     ]
 
 
@@ -190,3 +192,80 @@ def test_label_needs_one_model(tmp_path: Path) -> None:
     bench = load_bench()
     with pytest.raises(SystemExit):
         bench.main(["--models", "a", "b", "--label", "x", "--dry-run"])
+
+
+PRIVATE = """
+defaults:
+  size: {width_mm: 100, height_mm: 100}
+  tools: [{layer: 1, kind: pen, name: pen, width_mm: 0.3, color: "#111111"}]
+cases:
+  - id: secret
+    request: A fresh combination
+    checklist: [Point one, Point two]
+"""
+
+
+def test_private_cases_are_added_and_marked(tmp_path: Path) -> None:
+    bench = load_bench()
+    private = tmp_path / "private-cases.yaml"
+    private.write_text(PRIVATE)
+    cases = bench.load_cases([bench.CASES_FILE, private], ["pelican", "secret"])
+    assert [(c.id, c.private, c.control) for c in cases] == [
+        ("pelican", False, True),
+        ("secret", True, False),
+    ]
+    assert cases[1].size == {"width_mm": 100, "height_mm": 100}  # its own file's defaults
+    assert cases[1].checklist == ["Point one", "Point two"]
+    with pytest.raises(SystemExit, match="appears twice"):
+        bench.load_cases([private, private], None)
+
+
+def test_report_has_checklists_and_marks_control_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AXIOM_LLM_BACKEND", "fake")
+    bench = load_bench()
+    private = tmp_path / "private-cases.yaml"
+    private.write_text(PRIVATE)
+    out = tmp_path / "run"
+    common = ["--home", str(tmp_path / "home"), "--models", "fake-robot", "--runs", "1",
+              "--cases-file", str(bench.CASES_FILE), "--cases-file", str(private),
+              "--cases", "pelican,secret", "--out", str(out)]  # fmt: skip
+    bench.main([*common, "--label", "a"])
+    bench.main([*common, "--label", "b", "--append"])
+    report = (out / "report.html").read_text()
+    assert "pelican (control) · run 1" in report and "secret (private) · run 1" in report
+    # five pelican points and two secret points, for both drawings of each pair
+    assert report.count('class="check"') == 2 * (5 + 2)
+    assert report.count('data-control="1"') == 2 * 5
+    meta = json.loads((out / "meta.json").read_text())
+    assert [c["id"] for c in meta["cases"] if c["private"]] == ["secret"]
+
+
+TRUNCATING = """
+defaults:
+  size: {width_mm: 100, height_mm: 100}
+  tools: [{layer: 1, kind: pen, name: pen, width_mm: 0.3, color: "#111111"}]
+cases:
+  - id: runaway
+    request: A rose, truncate
+"""
+
+
+def test_thinking_budget_and_rescued_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AXIOM_LLM_BACKEND", "fake")
+    bench = load_bench()
+    cases = tmp_path / "cases.yaml"
+    cases.write_text(TRUNCATING)
+    out = tmp_path / "run"
+    bench.main(
+        ["--home", str(tmp_path / "home"), "--models", "fake-robot", "--runs", "1",
+         "--cases-file", str(cases), "--thinking-budget", "1000", "--out", str(out)]
+    )  # fmt: skip
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["sampling"]["thinking_budget"] == 1000
+    settings = bench.load_settings(out / "home")
+    assert settings.llm.for_model("fake-robot").thinking_budget == 1000
+    [result] = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+    assert result["rescued"] is True and result["final_ok"]
+    assert "<th>Rescued</th>" in (out / "report.html").read_text()

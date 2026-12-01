@@ -426,6 +426,7 @@ export type DesignState = 'idle' | 'running' | 'done' | 'failed' | 'cancelled'
 export type DesignPhase =
   | 'starting'
   | 'thinking'
+  | 'finishing'
   | 'writing'
   | 'running'
   | 'checking'
@@ -446,6 +447,8 @@ export interface DesignJob {
   phase?: DesignPhase
   attempt?: number
   max_attempts?: number
+  /** Answers cut off at max tokens and then written from the notes so far. */
+  rescues?: number
   elapsed_s?: number
   reply?: string
   reasoning?: string
@@ -501,6 +504,8 @@ export function subscribeDesign(slug: string, onSnapshot: (job: DesignJob) => vo
 export interface ModelSettings {
   temperature: number | null
   max_tokens: number | null
+  /** oMLX: tokens of thinking before the answer; null = the section's (or not sent). */
+  thinking_budget: number | null
   extra: Record<string, unknown>
 }
 
@@ -510,6 +515,7 @@ export interface LLMSettings {
   model: string | null
   temperature: number | null
   max_tokens: number
+  thinking_budget: number | null
   timeout_s: number
   models: Record<string, ModelSettings>
 }

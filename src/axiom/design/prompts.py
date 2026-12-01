@@ -176,6 +176,27 @@ def turn_message(artist_name: str, context: list[str], request: str, note: str =
     return "\n\n".join(parts)
 
 
+FINISH_NOTES_CHARS = 60_000  # the tail of cut-off reasoning sent back to the model
+
+
+def finish_message(reasoning: str, partial: str = "") -> str:
+    """After an answer was cut off at max tokens: the model's notes so far (and the start of
+    its answer, if any), and the request to write the answer now."""
+    notes = reasoning.strip()
+    if len(notes) > FINISH_NOTES_CHARS:
+        notes = "…" + notes[-FINISH_NOTES_CHARS:]
+    parts = ["Your reasoning was cut off at the length limit before you finished the answer."]
+    if notes:
+        parts.append(f"Your notes so far:\n<notes>\n{notes}\n</notes>")
+    if partial.strip():
+        parts.append(f"The start of your answer:\n<answer>\n{partial.strip()[-8000:]}\n</answer>")
+    parts.append(
+        "Write the complete answer now, in the same format as always (with one complete "
+        "script), without further deliberation."
+    )
+    return "\n\n".join(parts)
+
+
 def repair_message(number: int, error: str) -> str:
     return (
         f"The generator of iteration #{number} failed:\n```\n{error.strip()[-4000:]}\n```\n"
