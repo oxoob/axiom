@@ -1,0 +1,25 @@
+# Sampling per model family for scripts/bench_models.py, as each model's maker recommends,
+# so every model is compared at its own best settings rather than at another model's.
+# Matched against the model id (shell-style pattern, case-insensitive); the first match wins.
+# Models without a match: temperature 0.6, top_p 0.95, top_k 20, max_tokens 16,000.
+# Flags on the command line (--temperature, --top-p, --top-k, --max-tokens, --thinking-budget)
+# override this file for every model.
+# Keys: temperature, top_p, top_k, max_tokens, thinking_budget, extra (more request fields),
+# and source (where the values come from; not sent).
+
+models:
+  - match: "qwen3*"
+    source: Qwen3 thinking mode (the settings of the earlier Qwen runs)
+    temperature: 0.6
+    top_p: 0.95
+    top_k: 20
+
+  - match: "gemma-4*"
+    source: Gemma 4 model card
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 64
+    extra:
+      # Gemma 4 thinks only when asked to; its chat template switches thinking on with this.
+      # Check with --probe that the thinking arrives (and arrives apart from the answer).
+      chat_template_kwargs: {enable_thinking: true}

@@ -21,9 +21,16 @@ the simulated plotter: every turn goes through the same design loop, sandbox, SV
 and plot estimate as in the GUI. The LLM connection (server URL, API key) comes from the
 normal configuration ($AXIOM_HOME/config.yaml, or --home); projects there are not touched.
 
-Fairness: every model gets the same sampling settings (--temperature, --top-p, --top-k),
+Fairness: every model gets its maker's recommended sampling (scripts/bench/models.yaml;
+--temperature, --top-p, --top-k, --max-tokens and --thinking-budget override it for all),
 runs are sequential, models alternate (A B, B A, ...), and each model gets a warm-up request
 that is not counted, so model loading stays out of the timing.
+
+Before a long run with a new model, --probe asks each model one short question and shows
+whether its thinking arrives apart from the answer (and so is timed, shown and rescued):
+
+    uv run python scripts/bench_models.py --models A B --probe
+    uv run python scripts/bench_models.py --models A B --probe --thinking-budget 64
 
 Memory: on oMLX, only the model under test is loaded during a turn. Before each turn the
 other models are unloaded (pinned ones are left alone and reported), the model is loaded
@@ -48,6 +55,7 @@ import argparse
 import csv
 import ctypes
 import ctypes.util
+import fnmatch
 import html
 import json
 import os
@@ -71,7 +79,7 @@ import yaml
 
 from axiom.app import create_app
 from axiom.config import LLMSettings, ModelSettings, load_settings
-from axiom.llm import LLMError, create_client
+from axiom.llm import LLMError, LLMTruncated, create_client
 from axiom.plotter.simulated import SimulatedBackend
 from axiom.sandbox import resident_bytes, run_generator
 
@@ -84,6 +92,21 @@ CASES_FILE = ROOT / "scripts" / "bench" / "cases.yaml"
 # same format, used by default when present.
 PRIVATE_CASES_FILE = ROOT / "scripts" / "bench" / "private-cases.yaml"
 DEFAULT_MODELS = ["Qwen3.8-27B-4bit", "Qwen3.8-27B-8bit"]
+# Recommended sampling per model family; models without an entry get DEFAULT_SAMPLING.
+MODELS_FILE = ROOT / "scripts" / "bench" / "models.yaml"
+DEFAULT_SAMPLING: dict[str, Any] = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "max_tokens": 16_000,
+}
+SAMPLING_KEYS = ("temperature", "top_p", "top_k", "max_tokens", "thinking_budget", "extra")
+PROBE_PROMPT = (
+    "A square spiral starts with a side of 10 mm, and each next side is 5 mm longer. "
+    "How long is its 8th side? Think it through, then answer in one sentence."
+)
+# Thinking markup left in the answer text: the server did not separate this model's thinking.
+THINK_MARKUP_RE = re.compile(r"</?think>|<\|?/?(?:think|channel)\b|channel\|>|<\|think\|>", re.I)
 POLL_S = 0.25
 NA = "-"  # no value
 GUESS_MINUTES_PER_RUN = 4
@@ -323,16 +346,60 @@ class ModelManager:
 # --- running ----------------------------------------------------------------------------
 
 
-def bench_settings(source: LLMSettings, models: list[str], args: argparse.Namespace) -> dict:
-    sampling = ModelSettings(
-        temperature=args.temperature,
-        max_tokens=args.max_tokens,
-        thinking_budget=args.thinking_budget,
-        extra={"top_p": args.top_p, "top_k": args.top_k},
+def load_model_sampling(path: Path) -> list[dict[str, Any]]:
+    """The models file's entries (recommended sampling per model family); [] without a file."""
+    if not path.exists():
+        return []
+    entries = (yaml.safe_load(path.read_text()) or {}).get("models") or []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("match"), str):
+            raise SystemExit(f"{path}: each entry needs a match pattern")
+        if unknown := sorted(set(entry) - {"match", "source", *SAMPLING_KEYS}):
+            raise SystemExit(f"{path}: {entry['match']}: unknown keys {', '.join(unknown)}")
+    return entries
+
+
+def sampling_for(
+    model: str, entries: list[dict[str, Any]], args: argparse.Namespace
+) -> dict[str, Any]:
+    """Effective sampling for a model: the defaults, then its entry in the models file, then
+    the command line's flags. thinking_budget and extra only when set."""
+    sampling = dict(DEFAULT_SAMPLING)
+    for entry in entries:
+        if fnmatch.fnmatch(model.lower(), entry["match"].lower()):
+            sampling.update({k: v for k, v in entry.items() if k in SAMPLING_KEYS})
+            break
+    for key in SAMPLING_KEYS:
+        if key != "extra" and getattr(args, key, None) is not None:
+            sampling[key] = getattr(args, key)
+    return {k: v for k, v in sampling.items() if v is not None and v != {}}
+
+
+def sampling_text(sampling: dict[str, Any]) -> str:
+    return ", ".join(
+        f"{k} {json.dumps(v) if isinstance(v, dict) else v}" for k, v in sampling.items()
     )
+
+
+def bench_settings(
+    source: LLMSettings, samplings: dict[str, dict[str, Any]], timeout: float
+) -> dict:
+    """The run's config: the source's LLM connection, each model with its own sampling."""
     llm = source.model_dump(mode="json")
-    llm["models"] = {m: sampling.model_dump(mode="json") for m in models}
-    llm["timeout_s"] = max(llm["timeout_s"], args.timeout)
+    llm["models"] = {
+        model: ModelSettings(
+            temperature=s["temperature"],
+            max_tokens=s["max_tokens"],
+            thinking_budget=s.get("thinking_budget"),
+            extra={"top_p": s["top_p"], "top_k": s["top_k"], **s.get("extra", {})},
+        ).model_dump(mode="json")
+        for model, s in samplings.items()
+    }
+    llm["timeout_s"] = max(llm["timeout_s"], timeout)
+    try:
+        LLMSettings.model_validate(llm)
+    except ValueError as exc:  # pydantic's ValidationError, e.g. a budget too close to max tokens
+        raise SystemExit(f"sampling: {exc}") from None
     return {"plotter": {"backend": "simulated"}, "llm": llm}
 
 
@@ -486,9 +553,31 @@ def run_once(
     return result
 
 
+def source_llm(args: argparse.Namespace) -> LLMSettings:
+    """The LLM connection to benchmark: from --home, or the normal configuration."""
+    return load_settings(args.home).llm if args.home else load_settings().llm
+
+
+def check_available(source: LLMSettings, models: list[str]) -> None:
+    try:
+        available = create_client(source).models()
+    except LLMError as exc:
+        raise SystemExit(
+            f"LLM server: {exc} (use --home for the data folder with its settings)"
+        ) from None
+    missing = [m for m in models if m not in available]
+    if missing:
+        raise SystemExit(
+            f"not on the LLM server: {', '.join(missing)} (has: {', '.join(available)})"
+        )
+
+
 def run_bench(args: argparse.Namespace) -> None:
     cases = load_cases(args.cases_file or default_cases_files(), args.cases)
-    source = load_settings(args.home).llm if args.home else load_settings().llm
+    source = source_llm(args)
+    entries = load_model_sampling(MODELS_FILE)
+    samplings = {m: sampling_for(m, entries, args) for m in args.models}
+    settings_data = bench_settings(source, samplings, args.timeout)  # refuses bad sampling early
     runs = list(plan(cases, args.models, args.runs))
     print(f"{len(cases)} cases × {len(args.models)} models × {args.runs} runs = {len(runs)} turns")
     private = [c.id for c in cases if c.private]
@@ -498,12 +587,9 @@ def run_bench(args: argparse.Namespace) -> None:
         + (f"; private: {len(private)} ({', '.join(private)})" if private else "; no private cases")
     )
     print(f"models: {', '.join(args.models)}" + (f" (as {args.label})" if args.label else ""))
-    print(
-        f"sampling: temperature {args.temperature}, top_p {args.top_p}, top_k {args.top_k}, "
-        f"max_tokens {args.max_tokens}"
-        + (f", thinking_budget {args.thinking_budget}" if args.thinking_budget is not None else "")
-        + f"; LLM server {source.base_url} ({source.backend})"
-    )
+    print(f"LLM server {source.base_url} ({source.backend}); sampling:")
+    for model, sampling in samplings.items():
+        print(f"  {model}: {sampling_text(sampling)}")
     print(
         f"rough duration: ~{len(runs) * GUESS_MINUTES_PER_RUN // 60} h "
         f"{len(runs) * GUESS_MINUTES_PER_RUN % 60} min at ~{GUESS_MINUTES_PER_RUN} min a turn"
@@ -513,45 +599,29 @@ def run_bench(args: argparse.Namespace) -> None:
             print(f"  r{run} {case.id:12} {model}")
         return
 
-    try:
-        available = create_client(source).models()
-    except LLMError as exc:
-        raise SystemExit(
-            f"LLM server: {exc} (use --home for the data folder with its settings)"
-        ) from None
-    missing = [m for m in args.models if m not in available]
-    if missing:
-        raise SystemExit(
-            f"not on the LLM server: {', '.join(missing)} (has: {', '.join(available)})"
-        )
+    check_available(source, args.models)
     prepare_starts(cases)
 
     out: Path = args.out
     names = [args.label] if args.label else args.models
-    sampling = {
-        "temperature": args.temperature,
-        "top_p": args.top_p,
-        "top_k": args.top_k,
-        "max_tokens": args.max_tokens,
-    }
-    if args.thinking_budget is not None:  # only when set, so older runs can still be appended to
-        sampling["thinking_budget"] = args.thinking_budget
+    model_ids = dict(zip(names, args.models, strict=True))
+    by_name = {name: samplings[model] for name, model in model_ids.items()}
     case_list = [{k: v for k, v in vars(c).items() if k != "start_svg"} for c in cases]
     meta: dict[str, Any]
     if args.append:
-        meta = append_meta(out, names, sampling, case_list)
+        meta = append_meta(out, by_name, model_ids, case_list)
     else:
         meta = {
             "started": datetime.now().isoformat(timespec="seconds"),
             "models": names,
             "runs": args.runs,
             "cases": case_list,
-            "sampling": sampling,
+            "sampling": by_name,
             "host": os.uname().nodename,
             "memory_budget_gb": args.memory_budget or None,
             "memory_measure": MEMORY_MEASURE,
         }
-    meta.setdefault("model_ids", {}).update(dict(zip(names, args.models, strict=True)))
+    meta.setdefault("model_ids", {}).update(model_ids)
     phase = {
         "models": names,
         "started": datetime.now().isoformat(timespec="seconds"),
@@ -562,7 +632,7 @@ def run_bench(args: argparse.Namespace) -> None:
     home = out / "home"
     home.mkdir(exist_ok=True)
     config = home / "config.yaml"
-    config.write_text(yaml.safe_dump(bench_settings(source, args.models, args), sort_keys=False))
+    config.write_text(yaml.safe_dump(settings_data, sort_keys=False))
     os.chmod(config, 0o600)  # holds the API key
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
@@ -605,13 +675,33 @@ def run_bench(args: argparse.Namespace) -> None:
     write_report(out)
 
 
+def sampling_by_name(meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Sampling per name; older runs stored one sampling for all models."""
+    sampling = meta.get("sampling") or {}
+    if "temperature" in sampling:
+        return {name: sampling for name in meta.get("models", [])}
+    return sampling
+
+
 def append_meta(
-    out: Path, names: list[str], sampling: dict[str, Any], cases: list[dict[str, Any]]
+    out: Path,
+    samplings: dict[str, dict[str, Any]],
+    model_ids: dict[str, str],
+    cases: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """The run folder's meta, for adding a run: same sampling and cases, new names only."""
+    """The run folder's meta, for adding a run: same cases, new names only, and the same
+    sampling as before for a model already in the run (another configuration of it)."""
     meta = json.loads((out / "meta.json").read_text())
-    if meta.get("sampling") != sampling:
-        raise SystemExit(f"--append: the sampling differs from {out}'s: {meta.get('sampling')}")
+    earlier = sampling_by_name(meta)
+    for name, sampling in samplings.items():
+        for other, model in meta.get("model_ids", {}).items():
+            if model == model_ids[name] and earlier.get(other) != sampling:
+                raise SystemExit(
+                    f"--append: the sampling differs from {other}'s in {out} (also {model}): "
+                    f"{sampling_text(earlier.get(other) or {})}"
+                )
+    names = list(samplings)
+    meta["sampling"] = {**earlier, **samplings}
     if [c["id"] for c in meta["cases"]] != [c["id"] for c in cases]:
         raise SystemExit(f"--append: the cases differ from {out}'s")
     if meta.get("memory_measure", "resident") != MEMORY_MEASURE:
@@ -884,7 +974,10 @@ def write_report(out: Path) -> None:
         m: med(v if isinstance(v, list) else [v]) for m, v in meta.get("warm_up_s", {}).items()
     }
     warm = html.escape(", ".join(f"{m} {s} s" for m, s in loads.items()) or NA)
-    sampling = html.escape(json.dumps(meta.get("sampling", {})))
+    sampling = "<br>".join(
+        f"{html.escape(name)}: {html.escape(sampling_text(values))}"
+        for name, values in sampling_by_name(meta).items()
+    )
     page = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>axiom model benchmark</title>
 <style>
@@ -903,8 +996,9 @@ img, .none {{ width: 100%; aspect-ratio: 1; object-fit: contain; background: #ff
 #tally {{ font-weight: 600; }}
 </style></head><body>
 <h1>Model benchmark</h1>
-<p>Started {started} on {host} · {len(results)} turns · sampling {sampling} ·
+<p>Started {started} on {host} · {len(results)} turns ·
 load and warm-up (median): {warm}</p>
+<p><small>Sampling:<br>{sampling}</small></p>
 <h2>Per model</h2>{summary}
 <p><small>OK = the final iteration runs and passes the plotter check. Attempts include automatic
 repairs. Times are medians. "Rescued" = turns cut off at max tokens that then wrote their
@@ -956,6 +1050,68 @@ document.getElementById('reveal').onclick = () => {{
     print(f"report: {out / 'report.html'}")
 
 
+# --- probe ------------------------------------------------------------------------------
+
+
+def shorten(text: str, limit: int = 160) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def probe_verdict(reasoning: str, content: str) -> str:
+    """Whether a model's thinking reached axiom apart from its answer."""
+    if markup := THINK_MARKUP_RE.findall(content):
+        return (
+            f"thinking markup in the answer text ({', '.join(sorted(set(markup)))}): the server "
+            "does not separate this model's thinking, so it is not timed, shown or rescued"
+        )
+    if reasoning.strip():
+        return "OK: the thinking arrives apart from the answer"
+    return "no thinking: thinking mode seems off for this model (see its extra in models.yaml)"
+
+
+def probe(args: argparse.Namespace) -> None:
+    """One short question per model, with its benchmark sampling: does it think, and does the
+    thinking arrive apart from the answer?"""
+    source = source_llm(args)
+    entries = load_model_sampling(MODELS_FILE)
+    samplings = {m: sampling_for(m, entries, args) for m in args.models}
+    llm = LLMSettings.model_validate(bench_settings(source, samplings, args.timeout)["llm"])
+    check_available(source, args.models)
+    manager = None if args.no_isolate else ModelManager.connect(llm)
+    before = [m["id"] for m in manager.loaded()] if manager is not None else []
+    client = create_client(llm)
+    try:
+        for model in args.models:
+            print(f"{model}: {sampling_text(samplings[model])}")
+            if manager is not None:
+                manager.isolate(model)
+            reasoning = content = cut = ""
+            started = time.monotonic()
+            try:
+                for chunk in client.chat(
+                    [{"role": "user", "content": PROBE_PROMPT}], model, llm.for_model(model)
+                ):
+                    reasoning += chunk.reasoning
+                    content += chunk.content
+            except LLMTruncated as exc:
+                reasoning, content, cut = exc.reasoning, exc.content, " · cut off at max tokens"
+            except LLMError as exc:
+                print(f"  error: {exc}")
+                continue
+            print(
+                f"  {time.monotonic() - started:.0f} s · thinking {len(reasoning):,} chars · "
+                f"answer {len(content):,} chars{cut}"
+            )
+            print(f"  {probe_verdict(reasoning, content)}")
+            if reasoning:
+                print(f"  thinking: {shorten(reasoning)}")
+            print(f"  answer:   {shorten(content) or NA}")
+    finally:
+        if manager is not None:
+            manager.restore(before, args.models)
+
+
 # --- main -------------------------------------------------------------------------------
 
 
@@ -972,13 +1128,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--home", type=Path, help="axiom data folder with the LLM settings")
     parser.add_argument("--out", type=Path, help="run folder (default bench-out/<time>)")
     parser.add_argument("--timeout", type=float, default=1200, help="seconds per turn")
-    parser.add_argument("--temperature", type=float, default=0.6)
-    parser.add_argument("--top-p", type=float, default=0.95)
-    parser.add_argument("--top-k", type=int, default=20)
-    parser.add_argument("--max-tokens", type=int, default=16_000)
+    sampling = f"for every model (default: per model, from {MODELS_FILE.name})"
+    parser.add_argument("--temperature", type=float, help=sampling)
+    parser.add_argument("--top-p", type=float, help=sampling)
+    parser.add_argument("--top-k", type=int, help=sampling)
+    parser.add_argument("--max-tokens", type=int, help=sampling)
     parser.add_argument(
         "--thinking-budget", type=int, metavar="TOKENS",
-        help="oMLX: tokens of thinking before the answer (default: none)",
+        help="oMLX: tokens of thinking before the answer, for every model (default: none)",
     )  # fmt: skip
     parser.add_argument(
         "--memory-budget", type=float, default=16, metavar="GB",
@@ -991,9 +1148,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--label", help="name the results under this label (one model; e.g. M+MTP)")
     parser.add_argument(
         "--append", action="store_true",
-        help="add this run to an existing --out folder (same cases and sampling)",
+        help="add this run to an existing --out folder (same cases; same sampling for a model "
+        "already in it)",
     )  # fmt: skip
     parser.add_argument("--dry-run", action="store_true", help="show the plan only")
+    parser.add_argument(
+        "--probe", action="store_true",
+        help="ask each model one short question: does its thinking arrive apart from the answer?",
+    )  # fmt: skip
     parser.add_argument("--report-only", type=Path, metavar="DIR", help="rebuild a report")
     args = parser.parse_args(argv)
     if args.report_only:
@@ -1001,6 +1163,9 @@ def main(argv: list[str] | None = None) -> None:
         return
     if len(set(args.models)) != len(args.models):
         parser.error("--models: each model once")
+    if args.probe:
+        probe(args)
+        return
     args.out = args.out or ROOT / "bench-out" / datetime.now().strftime("%Y%m%d-%H%M")
     if args.label and len(args.models) != 1:
         parser.error("--label: one model only")

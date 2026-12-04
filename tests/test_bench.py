@@ -143,7 +143,7 @@ def test_append_refuses_another_memory_measure(tmp_path: Path) -> None:
     bench = load_bench()
     (tmp_path / "meta.json").write_text(json.dumps({"models": ["a"], "sampling": {}, "cases": []}))
     with pytest.raises(SystemExit, match="measured memory another way"):
-        bench.append_meta(tmp_path, ["b"], {}, [])
+        bench.append_meta(tmp_path, {"b": {}}, {"b": "b"}, [])
 
 
 def test_model_manager_only_for_omlx() -> None:
@@ -263,9 +263,78 @@ def test_thinking_budget_and_rescued_turns(tmp_path: Path, monkeypatch: pytest.M
          "--cases-file", str(cases), "--thinking-budget", "1000", "--out", str(out)]
     )  # fmt: skip
     meta = json.loads((out / "meta.json").read_text())
-    assert meta["sampling"]["thinking_budget"] == 1000
+    assert meta["sampling"]["fake-robot"]["thinking_budget"] == 1000
     settings = bench.load_settings(out / "home")
     assert settings.llm.for_model("fake-robot").thinking_budget == 1000
     [result] = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
     assert result["rescued"] is True and result["final_ok"]
     assert "<th>Rescued</th>" in (out / "report.html").read_text()
+
+
+def test_sampling_per_model_from_the_models_file() -> None:
+    bench = load_bench()
+    entries = bench.load_model_sampling(bench.MODELS_FILE)
+    flags = bench.argparse.Namespace(
+        temperature=None, top_p=None, top_k=None, max_tokens=None, thinking_budget=None
+    )
+    qwen = bench.sampling_for("Qwen3.8-27B-8bit", entries, flags)
+    gemma = bench.sampling_for("gemma-4-31b-it-6bit", entries, flags)
+    other = bench.sampling_for("some-model", entries, flags)
+    assert qwen == {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 16_000}
+    assert (gemma["temperature"], gemma["top_k"]) == (1.0, 64)
+    assert gemma["extra"] == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert other == bench.DEFAULT_SAMPLING
+    flags.temperature, flags.thinking_budget = 0.3, 8000  # the command line wins, for all
+    gemma = bench.sampling_for("Gemma-4-31B-it-6bit", entries, flags)
+    assert (gemma["temperature"], gemma["top_k"], gemma["thinking_budget"]) == (0.3, 64, 8000)
+    data = bench.bench_settings(LLMSettings(), {"gemma-4-31b-it-6bit": gemma}, 1200)
+    sent = LLMSettings.model_validate(data["llm"]).for_model("gemma-4-31b-it-6bit")
+    assert sent.extra == {
+        "top_p": 0.95,
+        "top_k": 64,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+
+
+def test_models_file_refuses_unknown_keys(tmp_path: Path) -> None:
+    bench = load_bench()
+    bad = tmp_path / "models.yaml"
+    bad.write_text("models:\n  - match: x*\n    temprature: 1\n")
+    with pytest.raises(SystemExit, match="unknown keys temprature"):
+        bench.load_model_sampling(bad)
+    assert bench.load_model_sampling(tmp_path / "missing.yaml") == []
+
+
+def test_append_another_model_with_its_own_sampling(tmp_path: Path) -> None:
+    bench = load_bench()
+    flat = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "max_tokens": 16_000}
+    (tmp_path / "meta.json").write_text(json.dumps({  # an older run: one sampling for all
+        "models": ["a"], "model_ids": {"a": "a"}, "sampling": flat, "cases": [],
+        "memory_measure": bench.MEMORY_MEASURE,
+    }))  # fmt: skip
+    other = {**flat, "temperature": 1.0}
+    meta = bench.append_meta(tmp_path, {"g": other}, {"g": "g"}, [])
+    assert meta["sampling"] == {"a": flat, "g": other}
+    with pytest.raises(SystemExit, match="sampling differs from a's"):
+        bench.append_meta(tmp_path, {"a2": other}, {"a2": "a"}, [])
+
+
+def test_probe_verdicts() -> None:
+    bench = load_bench()
+    assert bench.probe_verdict("Let me see.", "45 mm.").startswith("OK")
+    assert bench.probe_verdict("", "45 mm.").startswith("no thinking")
+    gemma = "<|channel>thought\nThe sides grow by 5 mm.<channel|>The 8th side is 45 mm."
+    assert "thinking markup in the answer" in bench.probe_verdict("", gemma)
+    assert "thinking markup" in bench.probe_verdict("", "<think>hm</think>45 mm")
+
+
+def test_probe_with_the_fake_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("AXIOM_LLM_BACKEND", "fake")
+    bench = load_bench()
+    bench.main(["--home", str(tmp_path / "home"), "--models", "fake-robot", "--probe"])
+    printed = capsys.readouterr().out
+    assert "fake-robot: temperature 0.6" in printed
+    assert "OK: the thinking arrives apart from the answer" in printed
+    assert not (tmp_path / "home").exists() or not any((tmp_path / "home").iterdir())

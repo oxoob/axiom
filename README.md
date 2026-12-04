@@ -30,7 +30,9 @@ thinking and total time, reasoning length, keep-intact and layer checks, oMLX me
 blind A/B sheet to judge the drawings. `--home` is the data folder with the LLM settings.
 On oMLX it loads one model at a time (other models are unloaded during the run and loaded
 again at the end; `--no-isolate` to skip), and marks models whose own peak memory exceeds
-`--memory-budget` (default 16 GB).
+`--memory-budget` (default 16 GB). Each model gets its maker's recommended sampling
+(`scripts/bench/models.yaml`); `--probe` asks each model one short question first, to check that
+its thinking arrives apart from the answer.
 
 ```bash
 uv run python scripts/bench_models.py --home data/demo --dry-run
