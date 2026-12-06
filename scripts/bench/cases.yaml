@@ -112,11 +112,12 @@ cases:
       - {layer: 2, kind: pen, name: light grey, width_mm: 0.3, color: "#a8b0b8"}
     request: >-
       Draw a 3D ball as a wire mesh of straight lines: a geodesic sphere, made by splitting
-      each triangle of an icosahedron into 4, twice (320 triangles), with every new point
-      pushed out onto the sphere. Radius 70 mm, centred on the page. Turn it 30° about the
-      vertical axis, then tilt its top 20° towards me, and draw it in perspective from 400 mm
-      away. Edges of triangles facing me go on layer 1; edges where both triangles face away
-      go on layer 2. Draw each edge once.
+      each triangle of an icosahedron into 4, twice (320 triangles), with every point,
+      including the icosahedron's 12 corners, on the sphere. Radius 70 mm, centred on the
+      page. Turn it 30° about the vertical axis, then tilt its top 20° towards me, and draw it
+      in perspective from 400 mm away. A triangle faces me when its outer side can be seen
+      from the camera point. Edges of triangles facing me go on layer 1; edges where both
+      triangles face away go on layer 2. Draw each edge once.
     expect_layers: [1, 2]
     checklist:
       - A ball of straight-edged triangles (not curves, not a latitude/longitude grid)
