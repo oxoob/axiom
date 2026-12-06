@@ -104,3 +104,22 @@ cases:
     request: >-
       A Hilbert curve of order 5 filling a 160 mm square in the centre of the page, drawn as
       one continuous line.
+
+  - id: geodesic-ball
+    title: 3D maths in code (mesh, perspective, front and back)
+    tools:
+      - {layer: 1, kind: pen, name: black, width_mm: 0.3, color: "#111111"}
+      - {layer: 2, kind: pen, name: light grey, width_mm: 0.3, color: "#a8b0b8"}
+    request: >-
+      Draw a 3D ball as a wire mesh of straight lines: a geodesic sphere, made by splitting
+      each triangle of an icosahedron into 4, twice (320 triangles), with every new point
+      pushed out onto the sphere. Radius 70 mm, centred on the page. Turn it 30° about the
+      vertical axis, then tilt its top 20° towards me, and draw it in perspective from 400 mm
+      away. Edges of triangles facing me go on layer 1; edges where both triangles face away
+      go on layer 2. Draw each edge once.
+    expect_layers: [1, 2]
+    checklist:
+      - A ball of straight-edged triangles (not curves, not a latitude/longitude grid)
+      - About 320 triangles, all on the sphere (not a plain icosahedron, not much finer)
+      - The black mesh is the near half; grey only behind it, never in front
+      - Turned and tilted, in perspective (not seen square-on from a vertex or a pole)
