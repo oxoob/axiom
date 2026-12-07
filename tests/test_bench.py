@@ -338,3 +338,73 @@ def test_probe_with_the_fake_llm(
     assert "fake-robot: temperature 0.6" in printed
     assert "OK: the thinking arrives apart from the answer" in printed
     assert not (tmp_path / "home").exists() or not any((tmp_path / "home").iterdir())
+
+
+def _two_layer_svg(front, back, polyline: bool = False) -> str:
+    from axiom.draw import Drawing
+
+    tools = [
+        {"layer": 1, "kind": "pen", "width_mm": 0.3, "color": "#111111"},
+        {"layer": 2, "kind": "pen", "width_mm": 0.3, "color": "#a8b0b8"},
+    ]
+    d = Drawing(200, 200, tools)
+    if polyline:  # the same edges, drawn as one path
+        d.layer(1).polyline([front[0][0], *(q for _, q in front)])
+    else:
+        for p, q in front:
+            d.layer(1).line(*p, *q)
+    for p, q in back:
+        d.layer(2).line(*p, *q)
+    return d.to_svg()
+
+
+def test_reference_match_scores_edges_per_layer() -> None:
+    bench = load_bench()
+    front = [((20, 20), (60, 20)), ((60, 20), (60, 60)), ((60, 60), (20, 60))]
+    back = [((100, 100), (150, 120)), ((150, 120), (120, 170))]
+    reference = _two_layer_svg(front, back)
+
+    assert bench.reference_match(reference, reference) == 1.0
+    # Reversed edges, drawn as one polyline, off by less than the tolerance: still a match.
+    shifted = [((q[0] + 0.2, q[1]), (p[0] + 0.2, p[1])) for p, q in back]
+    assert bench.reference_match(_two_layer_svg(front, shifted, polyline=True), reference) == 1.0
+    # One edge on the wrong layer: 4 of 5 found, plus 1 that is not in the reference.
+    moved = _two_layer_svg(front[:2], back + front[2:])
+    assert bench.reference_match(moved, reference) == round(4 / 6, 3)
+    # An edge too many, an edge missing, no drawing at all.
+    assert bench.reference_match(
+        _two_layer_svg(front, [*back, ((5, 5), (9, 9))]), reference
+    ) == round(5 / 6, 3)
+    assert bench.reference_match(_two_layer_svg(front, back[:1]), reference) == round(4 / 5, 3)
+    assert bench.reference_match(None, reference) == 0.0
+
+
+def test_geodesic_ball_reference() -> None:
+    bench = load_bench()
+    (case,) = bench.load_cases([bench.CASES_FILE], ["geodesic-ball"])
+    assert case.reference
+    result = bench.run_generator(
+        case.reference, case.size["width_mm"], case.size["height_mm"], case.tools
+    )
+    assert result.ok, result.error
+    segments = bench.layer_segments(result.svg)
+    assert (len(segments[1]), len(segments[2])) == (207, 273)
+
+
+def test_report_scores_against_the_reference(tmp_path: Path) -> None:
+    bench = load_bench()
+    (case,) = bench.load_cases([bench.CASES_FILE], ["geodesic-ball"])
+    reference = bench.run_generator(case.reference, 200, 200, case.tools).svg
+    (tmp_path / "svg").mkdir()
+    (tmp_path / "svg" / "right.svg").write_text(reference)
+    (tmp_path / "svg" / "empty.svg").write_text(_two_layer_svg([], [((5, 5), (9, 9))]))
+    row = {"case": "geodesic-ball", "run": 1, "state": "done", "final_ok": True}
+    results = [
+        {**row, "model": "a", "svg": "svg/right.svg"},
+        {**row, "model": "b", "svg": "svg/empty.svg"},
+        {**row, "model": "b", "run": 2, "svg": None, "state": "timeout", "final_ok": False},
+    ]
+    # A run from before cases had references: meta holds no script, so the cases file's is used.
+    meta = {"cases": [{k: v for k, v in vars(case).items() if k not in ("reference", "start_svg")}]}
+    bench.score_references(tmp_path, results, meta)
+    assert [r["reference_match"] for r in results] == [1.0, 0.0, 0.0]

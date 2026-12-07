@@ -16,6 +16,8 @@
 #   keep_intact        true: everything iteration #1 drew must still be there
 #   ambiguous          true: the reply should state the reading it chose
 #   checklist          optional: points to tick per drawing in the report's blind comparison
+#   reference          optional: a generator script (path relative to this file) that draws
+#                      the right answer; the report scores each drawing against it
 #   control            true: a well-known public test, likely in training data; the report
 #                      shows checklist scores for control cases apart from the others
 
@@ -119,6 +121,7 @@ cases:
       from the camera point. Edges of triangles facing me go on layer 1; edges where both
       triangles face away go on layer 2. Draw each edge once.
     expect_layers: [1, 2]
+    reference: reference/geodesic-ball.py
     checklist:
       - A ball of straight-edged triangles (not curves, not a latitude/longitude grid)
       - About 320 triangles, all on the sphere (not a plain icosahedron, not much finer)

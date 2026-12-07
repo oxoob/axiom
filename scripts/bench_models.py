@@ -81,6 +81,7 @@ from axiom.app import create_app
 from axiom.config import LLMSettings, ModelSettings, load_settings
 from axiom.llm import LLMError, LLMTruncated, create_client
 from axiom.plotter.simulated import SimulatedBackend
+from axiom.preview import read_strokes
 from axiom.sandbox import resident_bytes, run_generator
 
 if TYPE_CHECKING:
@@ -131,11 +132,24 @@ class Case:
     checklist: list[str] = field(default_factory=list)
     control: bool = False  # a well-known public test, likely in the models' training data
     private: bool = False  # from a private cases file
+    # A generator script that draws the right answer; the report compares every drawing of
+    # the case with it, edge by edge per layer (reference_match).
+    reference: str | None = field(default=None, repr=False)
     start_svg: str | None = field(default=None, repr=False)
 
 
 def default_cases_files() -> list[Path]:
     return [CASES_FILE, *([PRIVATE_CASES_FILE] if PRIVATE_CASES_FILE.exists() else [])]
+
+
+def read_reference(cases_file: Path, case: dict[str, Any]) -> str | None:
+    """The case's reference script; `reference` is a path relative to its cases file."""
+    if not case.get("reference"):
+        return None
+    path = cases_file.parent / case["reference"]
+    if not path.is_file():
+        raise SystemExit(f"case {case['id']}: reference {path} not found")
+    return path.read_text()
 
 
 def load_cases(paths: list[Path], only: list[str] | None) -> list[Case]:
@@ -159,6 +173,7 @@ def load_cases(paths: list[Path], only: list[str] | None) -> list[Case]:
                 checklist=[" ".join(str(item).split()) for item in merged.get("checklist") or []],
                 control=bool(merged.get("control")),
                 private=path.resolve() != CASES_FILE.resolve(),
+                reference=read_reference(path, merged),
             )
             if any(c.id == case.id for c in cases):
                 raise SystemExit(f"case {case.id!r} appears twice ({path})")
@@ -767,12 +782,116 @@ def loop(
         (out / "meta.json").write_text(json.dumps(meta, indent=2))
 
 
+# --- reference drawings -----------------------------------------------------------------
+
+# How far an edge's ends may lie from the reference's: wide enough for a valid variant of the
+# construction (e.g. a geodesic mesh pushed onto the sphere once at the end rather than
+# after each split, which moves points up to ~1.5 mm), well under the ~12 mm between corners.
+REFERENCE_TOLERANCE_MM = 2.0
+
+Segment = tuple[tuple[float, float], tuple[float, float]]
+
+
+def layer_segments(svg: str) -> dict[int, list[Segment]]:
+    """The drawing's straight pieces per layer: each polyline split at its points."""
+    _, _, strokes = read_strokes(svg)
+    segments: dict[int, list[Segment]] = {}
+    for stroke in strokes:
+        pieces = zip(stroke.points, stroke.points[1:], strict=False)
+        segments.setdefault(stroke.layer, []).extend((p, q) for p, q in pieces if p != q)
+    return segments
+
+
+def _matcher(segments: list[Segment], tol: float):
+    """A test whether a segment matches one of `segments` (either direction), via a grid of
+    their midpoints, so large drawings stay fast."""
+    grid: dict[tuple[int, int], list[Segment]] = {}
+    cell = max(tol * 4, 1.0)
+
+    def key(s: Segment) -> tuple[int, int]:
+        return (
+            int((s[0][0] + s[1][0]) / 2 // cell),
+            int((s[0][1] + s[1][1]) / 2 // cell),
+        )
+
+    for s in segments:
+        grid.setdefault(key(s), []).append(s)
+
+    def close(p: tuple[float, float], q: tuple[float, float]) -> bool:
+        return abs(p[0] - q[0]) <= tol and abs(p[1] - q[1]) <= tol
+
+    def matches(s: Segment) -> bool:
+        gx, gy = key(s)
+        return any(
+            (close(s[0], t[0]) and close(s[1], t[1])) or (close(s[0], t[1]) and close(s[1], t[0]))
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for t in grid.get((gx + dx, gy + dy), ())
+        )
+
+    return matches
+
+
+def reference_match(
+    svg: str | None, reference_svg: str, tol: float = REFERENCE_TOLERANCE_MM
+) -> float:
+    """How closely a drawing matches the reference, 0 to 1: the reference's edges found on the
+    same layer, divided by the reference's edges plus the drawing's edges that are not in the
+    reference. 1.0 = the same edges on the same layers; no drawing = 0."""
+    if not svg:
+        return 0.0
+    drawn, wanted = layer_segments(svg), layer_segments(reference_svg)
+    found = extra = total = 0
+    for layer in set(drawn) | set(wanted):
+        mine, theirs = drawn.get(layer, []), wanted.get(layer, [])
+        total += len(theirs)
+        in_drawing, in_reference = _matcher(mine, tol), _matcher(theirs, tol)
+        found += sum(in_drawing(s) for s in theirs)
+        extra += sum(not in_reference(s) for s in mine)
+    return round(found / max(1, total + extra), 3)
+
+
+def reference_svgs(meta: dict[str, Any]) -> dict[str, str]:
+    """Per case id, the reference drawing: from the script stored in the run's meta, or (for
+    runs made before cases had references) from the case of the same id in the cases files."""
+    scripts = {c["id"]: c["reference"] for c in meta["cases"] if c.get("reference")}
+    missing = [c for c in meta["cases"] if not c.get("reference")]
+    if missing:
+        current = {c.id: c for c in load_cases(default_cases_files(), None)}
+        for case in missing:
+            known = current.get(case["id"])
+            if known is not None and known.reference:
+                scripts[case["id"]] = known.reference
+    svgs = {}
+    for case in meta["cases"]:
+        script = scripts.get(case["id"])
+        if script is None:
+            continue
+        size = case["size"]
+        result = run_generator(script, size["width_mm"], size["height_mm"], case["tools"])
+        if not result.ok or result.svg is None:
+            raise SystemExit(f"case {case['id']}: the reference script fails: {result.error}")
+        svgs[case["id"]] = result.svg
+    return svgs
+
+
+def score_references(out: Path, results: list[dict[str, Any]], meta: dict[str, Any]) -> None:
+    """Set reference_match on each result of a case with a reference."""
+    references = reference_svgs(meta)
+    for r in results:
+        reference = references.get(r["case"])
+        if reference is None:
+            continue
+        svg = (out / r["svg"]).read_text() if r.get("svg") else None
+        r["reference_match"] = reference_match(svg, reference)
+
+
 # --- report -----------------------------------------------------------------------------
 
 CSV_FIELDS = [
     "case", "model", "run", "state", "final_ok", "first_try_ok", "attempts", "iterations",
     "total_s", "thinking_s", "writing_s", "sandbox_s", "reasoning_chars", "output_chars",
-    "output_cps", "rescued", "model_id", "keep_intact",
+    "output_cps", "rescued", "model_id", "keep_intact", "reference_match",
     "layers_ok", "stated_reading", "check_warnings", "estimate_s", "points",
     "llm_model_gb", "llm_loaded_gb", "llm_server_peak_gb", "other_models",
     "summary", "reply", "error", "svg",
@@ -807,6 +926,8 @@ def model_rows(
         base = base_gb.get(model) if isinstance(base_gb, dict) else base_gb
         rs = [r for r in results if r["model"] == model]
         keep = [r["keep_intact"] for r in rs if r["keep_intact"] is not None]
+        match = [r["reference_match"] for r in rs if r.get("reference_match") is not None]
+        exact = sum(m == 1.0 for m in match)
         sizes = [r["llm_model_gb"] for r in rs if r.get("llm_model_gb")]
         loaded = [r["llm_loaded_gb"] for r in rs if r.get("llm_loaded_gb")]
         peaks = [r["llm_server_peak_gb"] for r in rs if r["llm_server_peak_gb"]]
@@ -833,6 +954,9 @@ def model_rows(
                 med([r["reasoning_chars"] for r in rs]),
                 med([r.get("output_cps") for r in rs]),
                 f"{100 * statistics.mean(keep):.0f}%" if keep else NA,
+                f"{100 * statistics.mean(match):.0f}% ({exact}/{len(match)} exact)"
+                if match
+                else NA,
                 pct([r["stated_reading"] for r in rs]),
                 pct([r["layers_ok"] for r in rs]),
                 f"{statistics.median(sizes):.1f}" if sizes else NA,
@@ -865,6 +989,7 @@ def write_report(out: Path) -> None:
     results = read_results(out)
     meta = json.loads((out / "meta.json").read_text())
     models: list[str] = meta["models"]
+    score_references(out, results, meta)
     with (out / "results.csv").open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -879,8 +1004,8 @@ def write_report(out: Path) -> None:
         [
             "Model", "Turns", "OK first try", "OK in the end", "Attempts (avg)", "Rescued",
             "Total s (median)", "Thinking s", "Writing s", "Reasoning chars", "Output ch/s",
-            "Kept #1 intact", "Stated reading", "Layers used", "Model GB (oMLX)",
-            "Loaded GB", "Peak GB",
+            "Kept #1 intact", "Matches reference", "Stated reading", "Layers used",
+            "Model GB (oMLX)", "Loaded GB", "Peak GB",
             *([f"Model ≤ {budget:g} GB"] if budget else []),
         ],
         model_rows(results, models, budget, phase_bases(meta)),
@@ -916,10 +1041,12 @@ def write_report(out: Path) -> None:
         row = [case_name(case_id)]
         for model in models:
             rs = [r for r in results if r["case"] == case_id and r["model"] == model]
+            match = [r["reference_match"] for r in rs if r.get("reference_match") is not None]
             row.append(
                 f"{sum(r['final_ok'] for r in rs)}/{len(rs)} ok · "
                 f"{med([r['total_s'] for r in rs])} s · "
                 f"{med([r['reasoning_chars'] for r in rs])} ch"
+                + (" · reference " + ", ".join(f"{100 * m:.0f}%" for m in match) if match else "")
             )
         per_case_rows.append(row)
     per_case = table(["Case", *models], per_case_rows)
@@ -1003,7 +1130,10 @@ load and warm-up (median): {warm}</p>
 <p><small>OK = the final iteration runs and passes the plotter check. Attempts include automatic
 repairs. Times are medians. "Rescued" = turns cut off at max tokens that then wrote their
 answer from the notes so far. "Kept #1 intact" = share of iteration #1's paths still present
-(follow-up cases). "Stated reading" = the reply names the reading it chose (ambiguous case).
+(follow-up cases). "Matches reference" = how closely the drawing matches the case's reference
+drawing, edge by edge on the same layer (100% = the same edges on the same layers; average over
+the cases that have one, with the number of exact matches). "Stated reading" = the reply
+names the reading it chose (ambiguous case).
 "Layers used" = all expected layers drawn. {html.escape(memory_note)}</small></p>
 <h2>Per case</h2>{per_case}
 <h2>Blind comparison</h2>
