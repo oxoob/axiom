@@ -25,8 +25,9 @@ or try it without a model: `AXIOM_LLM_BACKEND=fake make dev-api`.
 
 `scripts/bench_models.py` runs representative design turns (cases in `scripts/bench/cases.yaml`,
 plus `scripts/bench/private-cases.yaml` when present: git-ignored, for cases that must stay out
-of future training data; copy it to the Plotter Host by hand) against several models and writes a report to `bench-out/<time>/report.html`: success, repairs,
-thinking and total time, reasoning length, keep-intact and layer checks, oMLX memory, and a
+of future training data; copy it to the Plotter Host by hand) against several models and writes
+a report to `bench-out/<time>/report.html`: success, repairs, thinking and total time, reasoning
+length, keep-intact and layer checks, the match with a reference drawing, oMLX memory, and a
 blind A/B sheet to judge the drawings. `--home` is the data folder with the LLM settings.
 On oMLX it loads one model at a time (other models are unloaded during the run and loaded
 again at the end; `--no-isolate` to skip), and marks models whose own peak memory exceeds
@@ -34,8 +35,14 @@ again at the end; `--no-isolate` to skip), and marks models whose own peak memor
 (`scripts/bench/models.yaml`); `--probe` asks each model one short question first, to check that
 its thinking arrives apart from the answer.
 
+A case with one right answer can name a generator script that draws it (`reference` in
+`cases.yaml`, scripts in `scripts/bench/reference/`). The report then shows per drawing how much
+of it matches, edge by edge and per layer. `--report-only` rebuilds a report without running any
+model, and also scores runs made before their case had a reference.
+
 ```bash
 uv run python scripts/bench_models.py --home data/demo --dry-run
+uv run python scripts/bench_models.py --home data/demo --probe
 uv run python scripts/bench_models.py --home data/demo --runs 2
 uv run python scripts/bench_models.py --report-only bench-out/<time>
 ```

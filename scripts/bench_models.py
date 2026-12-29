@@ -10,6 +10,10 @@ git-ignored, for cases that must stay out of future models' training data (copy 
 Plotter Host by hand). Cases can carry a checklist, ticked per drawing in the report's blind
 comparison; "control" cases are well-known public tests, scored apart from the others.
 
+A case with one right answer can name a reference script (scripts/bench/reference/). The report
+runs it and scores each drawing against it, edge by edge and per layer (reference_match). This
+happens when the report is built, so --report-only also scores runs made before the case had one.
+
 One model in two configurations (e.g. oMLX's MTP off and on, changed in oMLX between the
 runs): name each run with --label and add the second to the first's folder with --append:
 
